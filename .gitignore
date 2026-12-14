@@ -1,0 +1,17 @@
+.gradle/
+.cxx/
+build/
+local.properties
+keystore.properties
+*.apk
+*.aab
+*.exe
+*.dll
+*.lib
+*.jks
+*.keystore
+*.pfx
+*.p12
+pc_arch_*.bin
+save/
+shots/

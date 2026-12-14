@@ -1,14 +1,32 @@
-﻿# Dimobox HR Redux
+# Dimobox HR Redux
 
-Порт Hard Reset Redux на собственном движке: ПК (клавиатура/мышь, геймпад), VR через OpenXR/SteamVR, Android. Автор: dimobox.
+Неофициальный фан-порт Hard Reset Redux для Windows, VR (OpenXR) и Android на собственном движке C++. Автор движка и порта — **Dimobox**. Оригинальную игру разработала Flying Wild Hog.
 
-> **Неофициальный фан-проект, не связан с Flying Wild Hog.** Нужна купленная копия Hard Reset Redux: игровые данные читаются из установленной игры и в сборки не входят.
->
-> Unofficial fan project, not affiliated with Flying Wild Hog. Requires a purchased copy of Hard Reset Redux; no game data is included.
+Исходники порта опубликованы **14 декабря 2026 года**. Для запуска кампании нужна своя установленная копия Hard Reset Redux. Движок читает данные из этой копии. Архивы игры, извлечённые текстуры, уровни, музыка и исполняемые файлы оригинала в исходный репозиторий не входят.
 
-Бесплатно, исходный код закрыт: только готовые сборки во вкладке [Releases](../../releases).
+## Сборка Windows и VR
 
-## Установка (ПК)
-Распакуй папку `DimoboxHRRedux_PC` в папку игры Hard Reset Redux (рядом с `pc_arch_*.bin`) и запусти `DimoboxHRRedux.exe`. VR: `DimoboxHRRedux_VR.bat` (подробности в `VR_GUIDE.txt`).
+Нужны Visual Studio с C++ и CMake 3.20 или новее. Из корня репозитория:
 
-Шрифт меню основан на Teko (Indian Type Foundry, SIL Open Font License 1.1).
+    cmake -S pc -B build -A x64
+    cmake --build build --config Release
+
+CMake скачает загрузчик OpenXR 1.1.65 из официального репозитория Khronos и проверит SHA‑256. Для сборки без сети можно передать путь к уже распакованному пакету через -DHR_OPENXR_SDK=путь.
+
+Запускайте DimoboxHRRedux.exe из build/Release с параметром -data "путь к установленной игре". В папке игры должны лежать pc_arch_*.bin. Для VR запустите приложение с дополнительным параметром -vr и настроенным OpenXR runtime.
+
+## Сборка Android
+
+Нужны JDK 17, Android SDK 34, NDK 26.1.10909125 и CMake 3.22.1. Настройте ANDROID_HOME или локальный local.properties, затем запустите:
+
+    .\gradlew.bat assembleDebug
+
+APK появится в app/build/outputs/apk/debug/. Приложение предложит выбрать папку с вашими архивами игры. Для запуска требуются pc_arch_level2.bin и pc_arch_scripts.bin. Архивы нужных уровней хранятся рядом.
+
+## Авторство
+
+Сохраняйте указание **«Автор движка и порта — Dimobox»** и уведомление об авторских правах. Собственный код порта доступен по [MIT](LICENSE). Условия сторонних компонентов перечислены в [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+## English
+
+Dimobox HR Redux is an unofficial fan port built on Dimobox's own engine for Windows, OpenXR and Android. The port source was published on December 14, 2026. A legitimately obtained copy of the original game is needed for campaign data. Credit Dimobox as the author of the engine and port, and retain the license notices.

@@ -1,0 +1,138 @@
+// HR Redux Mobile — главное меню как в Redux: 3D-машина data/items/menu_machine (скрипты misc/main_menu.nut,
+// misc/main_menu_lights.nut, main/managers/menumanager.nut). Камера сидит на кости "camera" машины; окно меню
+// выезжает на одной из пластин (Show_0_N / Show_1_N), на нём — пункты меню шрифтом anderson_rus и строки из
+// localisation_unicode/ru/original/ui.uni. Звуки: gui_sfx / gui_sfx_comp (FSB5), menu_machine (FSB4). Автор: dimobox
+#pragma once
+#include <functional>
+#include <atomic>
+#include <memory>
+#include <thread>
+#include <string>
+#include <vector>
+#include "archive.h"
+#include <android/asset_manager.h>
+#include "audio.h"
+#include "font.h"
+#include "level.h"
+#include "skinned.h"
+
+class Hud;
+
+struct MenuAction {
+    enum Type { None, StartLevel, Exit, Resume, OpenUrl } type = None;
+    int level = 0;
+    const char* url = nullptr;   // OpenUrl: ссылка автора
+};
+
+struct DebugFlags { bool god = false, infAmmo = false, noEnemies = false; float sens = 1.f; int lang = 0; /* 0 — русский, 1 — English */
+                    float fov = 70.f, gunFov = 58.f; /* угол обзора камеры и оружия, градусы */
+                    bool vibro = true; /* вибрация при уроне и взрывах */ bool nmaps = true; /* карты нормалей и блики */
+                    // графика: доля разрешения 3D, свечение, дальность (0 близко, 1 средне, 2 далеко), динамический свет,
+                    // частицы и следы (0 мало, 1 много), ореолы ламп
+                    float rscale =
+#ifdef HR_PC
+                        1.0f;   // PC: полное разрешение
+#else
+                        0.7f;
+#endif
+                     bool bloom = true; int dist = 1; bool dlights = true; int fx = 1; bool flares = true; bool cardboard = false;
+                     float cbIpd = 69.f, cbLens = 0.3f, cbFov = 90.f; };   // Cardboard: расстояние между линзами (мм), сила коррекции линз, обзор   // cardboard — VR-режим телефона (очки Cardboard)
+
+class Menu {
+public:
+    bool init(const Archives& A, Mixer* mixer, Hud* hud, const std::vector<std::string>& levels);
+    void destroy();
+    void enter(bool canResume = false); // вернуться в меню (из игры); canResume — уровень на паузе, «Продолжить игру» доступно
+    MenuAction update(float dt);
+    void draw(int W, int H, const float* vrVP = nullptr, const float* vrEye = nullptr);   // VR: матрица и точка глаза
+    // VR: луч контроллера (мир меню) -> пункт под лучом (подсветка), точка на окне; click — выбрать
+    int pick(const float* o, const float* d, bool click, float* hitP);
+    const float* viewPos() const { return camPos; }
+    const float* viewFwd() const { return camFwd; }
+    void tap(float x, float y);         // касание экрана (пиксели)
+    void hover(float x, float y);       // мышь без нажатия: подсветка пункта
+    const char* urlReq = nullptr;       // ссылка, которую надо открыть (забирает main)
+    void key(int k);                    // клавиатура: 1 вверх, 2 вниз, 3 выбрать, 4 назад, 5 влево, 6 вправо
+    float optGet(int id) const;         // ползунки настроек: значение 0..1
+    void optSet(int id, float v);       // и установка (с шагом); после — пересборка страниц и сохранение
+    float loadProgress() const { return progress; }
+    DebugFlags flags;
+    AAssetManager* assets = nullptr;   // шрифт меню (Teko + кириллица) лежит в assets/fonts
+    std::string cfgPath;               // файл настроек (язык, чувствительность)
+    void storyCue(bool opening);
+    const Pcm* storyVoice(const std::string& reference);
+    Font& uiFont() { return font; }
+    // экран загрузки пишет тем же шрифтом
+    float uiFontK() const { return fontK; }
+    std::string text(const std::string& key, const char* def) const { return str(key, def); }
+    void loadLevelText(const std::string& levelName);
+    void refresh() { int k = page; buildPages(); page = k; }   // пересобрать подписи (галочки) после смены настроек снаружи
+    void store() { saveCfg(); }
+    Level* bgLevel() { return bg && bg->vertCount ? bg.get() : nullptr; }
+    std::function<void()> afterScene;
+    int vpW = 0;
+    bool head = false; float headYaw = 0, headPitch = 0, headFov = 0;   // Cardboard: поворот головы (гироскоп) и обзор вокруг камеры меню   // Cardboard: ширина области вывода (буфер глаза шире раскладки W) — 0 — как W   // после 3D-сцены, до окна меню (постобработка)
+private:
+    void saveCfg();
+    std::string T(const char* ru, const char* en) const { return flags.lang ? en : ru; }
+    struct Item { std::string text; int id; bool enabled = true; bool half = false;
+                  uint8_t kind = 0; float val = 0; std::string vtext; };   // kind: 0 кнопка, 1 ползунок (val 0..1), 2 галочка (val 0/1), 3 выбор (vtext)   // half: два подряд — в одну строку (Настройка | Дополнительно)
+    struct Page { std::string title; std::vector<Item> items; bool large = false; std::string sub; };   // sub — мелкая строка сверху (профиль)
+    const Archives* arch = nullptr;
+    Mixer* mix = nullptr;
+    Hud* hud = nullptr;
+    SoundLib lib;
+    std::map<std::string, std::string> voiceNames;
+    Sfx sHover, sClick, sFadeIn, sFadeOut, sAmbient, sMachine, sButton, sAccept;
+    int ambVoice = 0;
+    // музыка меню: music_stream_menu.fsb / menu-music-combined, декодируется в фоне
+    std::unique_ptr<Pcm> music; std::thread musicThread; std::atomic<int> musicState{0};   // 0 — грузится, 1 — готова, 2 — нет
+    int musicVoice = 0; bool inMenu = false;
+    std::unique_ptr<Level> bg;
+    SkinnedModel machine;
+    SkinRenderer rend;
+    bool machineOk = false;
+    Font font;
+    std::vector<std::string> levels;
+    std::vector<std::pair<std::string, std::string>> strings[2];   // ключ -> текст (UTF-8): ru, en
+    float fontK = 1.f;                                              // поправка размера под высоту букв шрифта
+    std::string str(const std::string& key, const char* def) const;
+    // анимация машины
+    const Clip* clip = nullptr; float clipT = 0; bool clipLoop = false;
+    int boneCam = -1, boneWin = -1;
+    // точки крепления из menu_machine.hkt (hkaBoneAttachment): окно меню крепится к Attachment_Display_*
+    struct Att { std::string name; int bone = -1; float m[16]; };
+    std::vector<Att> atts;
+    int attWin = -1;
+    std::vector<float> world, pal;
+    std::vector<Xform> pose;
+    float progress = 0, time = 0;
+    // меню
+    int page = 0, nextPage = -1, plate = 0, size = 0, hot = -1;
+    float hotT = 0, winAlpha = 0;
+    enum Phase { Startup, Showing, Shown, Hiding } phase = Startup;
+    MenuAction pending;
+    std::vector<Page> pages;
+    void buildPages();
+    void play(const std::string& name, bool loop);
+    void showPage(int p);
+    void activate(int id);
+    void sfx(const Sfx& s, float vol);
+    // для попадания пальцем: прямоугольники пунктов на экране
+    struct Hit { float x0, y0, x1, y1; int idx; };
+    std::vector<Hit> hits;
+    std::vector<Hit> lhits;              // те же пункты в разметке окна (0..1) — для луча VR
+    float plateM[16]; bool plateOk = false, rayHot = false;   // rayHot — подсветка от луча (клавиатуре не мешает)
+    float camPos[3] = {0, -3, 1.2f}, camFwd[3] = {0, 1, 0};
+    int camAxis = -1;
+    // эффекты сцены (main_menu.nut: fx_sparks_menu_machine[_back] на sparks_top/sparks_back, fx_menu_machine_dust на root_attachment)
+    struct MPart { float p[3], v[3], life, max, size; uint8_t kind; float rot = 0, rs = 0; };   // kind: 0 искра, 1 пылинка, 2 пар
+    GLuint steamTex = 0;
+    float menuEnv = 0.4f;                 // textures: steam (p_smoke_pi)
+    float steamAcc[2] = {0, 0}, eleT = 0, eleNext = 0.5f, eleOn = 0; unsigned eleSeed = 1;
+    std::vector<MPart> mparts;
+    float fxT = 0, fxLast = -1;
+    bool attWorld(const char* name, float* out) const;   // точка крепления в мире (поза текущего кадра)
+    void updateFx(float dt);
+    void drawFx(const float* VP, const float* eye);
+};

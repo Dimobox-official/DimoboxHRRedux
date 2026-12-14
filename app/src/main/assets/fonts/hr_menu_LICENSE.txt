@@ -1,0 +1,4 @@
+hr_menu — шрифт меню порта (dimobox): Teko Regular + кириллица, собранная из глифов Teko (HRMOD_tools/fontgen).
+Teko: Copyright (c) 2014 Indian Type Foundry (info@indiantypefoundry.com).
+Шрифт распространяется по лицензии SIL Open Font License 1.1: https://openfontlicense.org
+Производный шрифт распространяется на тех же условиях (OFL 1.1), отдельно не продаётся.

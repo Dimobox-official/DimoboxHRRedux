@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.22)
+project(hrmobile CXX C)
+set(GLUE ${ANDROID_NDK}/sources/android/native_app_glue)
+add_library(native_app_glue STATIC ${GLUE}/android_native_app_glue.c)
+
+# Squirrel 2.2 — язык скриптов оригинальной игры (zlib-лицензия, Alberto Demichelis)
+file(GLOB SQ_SRC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/squirrel/*.cpp)
+add_library(squirrel STATIC ${SQ_SRC})
+target_compile_definitions(squirrel PUBLIC _SQ64)
+target_compile_options(squirrel PRIVATE -O2 -w -fno-strict-aliasing)
+target_include_directories(squirrel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/squirrel)
+
+add_library(hrmobile SHARED main.cpp archive.cpp dds.cpp level.cpp collision.cpp script.cpp hkt.cpp anim.cpp skinned.cpp game.cpp game_vr.cpp hud.cpp audio.cpp mp2.cpp font.cpp menu.cpp music.cpp ragdoll.cpp video.cpp loading.cpp world.cpp screens.cpp combatmusic.cpp)
+target_include_directories(hrmobile PRIVATE ${GLUE})
+target_compile_options(hrmobile PRIVATE -O2 -Wall -Wno-unused-variable)
+set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -u ANativeActivity_onCreate")
+target_link_libraries(hrmobile squirrel native_app_glue android log EGL GLESv3 z aaudio mediandk)
