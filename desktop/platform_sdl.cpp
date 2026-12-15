@@ -6,6 +6,7 @@
 #include <EGL/egl.h>
 #include <GLES3/gl32.h>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <ctime>
 #include "video.h"
@@ -346,12 +347,23 @@ static int run(int argc, char** argv) {
         auto now = time(nullptr);
         char stamp[64]{};
         strftime(stamp, sizeof stamp, "run_%Y%m%d_%H%M%S_", localtime(&now));
-        logFile = fopen((save / (std::string(stamp) + std::to_string(getpid()) + ".log")).c_str(), "w");
+        std::string runId = std::string(stamp) + std::to_string(getpid());
+        logFile = fopen((save / (runId + ".log")).c_str(), "w");
         if (!logFile) { LOGI("Cannot write to %s", save.c_str()); return 2; }
         LOGI("Profile: %s", save.c_str());
-        if (fs::exists(save / "gamedir.txt")) {
-            LOGI("Existing gamedir.txt overrides -data. Use -save with a profile directory without gamedir.txt");
-            return 2;
+        if (fs::is_regular_file(save / "gamedir.txt")) {
+            std::ifstream input(save / "gamedir.txt");
+            std::string oldPath;
+            std::getline(input, oldPath);
+            while (!oldPath.empty() && (unsigned char)oldPath.back() <= ' ') oldPath.pop_back();
+            if (!oldPath.empty() && fs::weakly_canonical(oldPath) != fs::weakly_canonical(data)) {
+                LOGI("Profile gamedir.txt overrides -data. Use -save with a different profile directory.");
+                return 2;
+            }
+        }
+        if (!getenv("HR_SMOKE") && fs::is_regular_file(save / "menu.cfg")) {
+            fs::create_directories(save / "history");
+            fs::copy_file(save / "menu.cfg", save / "history" / (runId + ".cfg"), fs::copy_options::skip_existing);
         }
     }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
