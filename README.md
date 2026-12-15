@@ -1,5 +1,7 @@
 # Dimobox HR Redux
 
+Ветка beta 37 включает [порт и результаты проверок](BETA37.md), [Dimobox Studio и пять бенчмарков](DimoboxEngine/README.md), [сборку SDL для Linux и macOS](desktop/README.md). Готовая браузерная версия Studio собирается задачей Build Dimobox Studio в GitHub Actions. Для ручной сборки в каталоге DimoboxEngine выполните `npm ci`, затем `npm run dist`.
+
 Неофициальный фан-порт Hard Reset Redux для Windows, VR (OpenXR) и Android на собственном движке C++. Автор движка и порта — **Dimobox**. Оригинальную игру разработала Flying Wild Hog.
 
 Исходники порта опубликованы **14 декабря 2026 года**. Для запуска кампании нужна своя установленная копия Hard Reset Redux. Движок читает данные из этой копии. Архивы игры, извлечённые текстуры, уровни, музыка и исполняемые файлы оригинала в исходный репозиторий не входят.

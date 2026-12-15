@@ -1,0 +1,36 @@
+name: Build Dimobox Studio
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/beta37-studio]
+    paths:
+      - 'DimoboxEngine/**'
+      - '.github/workflows/studio.yml'
+permissions:
+  contents: read
+jobs:
+  studio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: DimoboxEngine
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm test
+      - run: npm run dist
+      - name: Package browser editor, local server, original examples and benchmarks
+        run: |
+          mkdir -p ../dist/DimoboxEngine
+          cp -r ../LICENSE *.mjs *.cmd README.md package*.json studio.html theme.css Editor.html Examples Materials Benchmarks bench tests legacy ../dist/DimoboxEngine/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dimobox-Studio-Web
+          path: dist/
+          if-no-files-found: error
