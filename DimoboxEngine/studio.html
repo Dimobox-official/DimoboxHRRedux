@@ -1,0 +1,49 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Dimobox Studio</title>
+<style>/*THEME*/</style>
+<body>
+<header><div class="brand"><svg viewBox="0 0 32 32"><path fill="#f3a55d" d="M2 7 15 0l14 7-14 8zM1 10l12 7v14L1 24zm15 7 13-7v14l-13 7z"/></svg>DIMОBOX <small>STUDIO</small></div>
+<nav id="modes"><button class="on" data-mode="editor">Сцена</button><button data-mode="code">{ } Код</button><button data-mode="ai">✦ Агент</button><button data-mode="logs">Журналы</button></nav>
+<div class="row"><button id="undo" title="Отменить · Ctrl Z">↶</button><button id="redo" title="Повторить · Ctrl Y">↷</button><button id="open">Открыть</button><button id="save">Сохранить</button><button id="export">Экспорт игры</button><button id="play" class="main">▶ Играть</button></div></header>
+<main>
+<aside id="left"><section><p class="eyebrow">ПРОЕКТ</p><input id="name" aria-label="Название карты"><div class="row"><button id="new">Новая карта</button><button id="import">Импорт 3D</button></div></section>
+<section><p class="eyebrow">СОЗДАТЬ</p><div id="palette"></div></section>
+<section id="tree"><p class="eyebrow">ОБЪЕКТЫ <span id="count"></span></p><input id="filter" placeholder="Поиск по сцене"><div id="list"></div></section>
+<button id="legacy">Экспорт карты · DX8</button><button id="bench">↗ &nbsp; Бенчмарки</button><button id="port">↗ &nbsp; Запустить порт PC</button></aside>
+<div id="stage"><div class="overlay toolbar"><button data-transform="translate" title="Перемещение">✥ Сдвиг</button><button data-transform="rotate">⟳ Поворот</button><button data-transform="scale">⤢ Размер</button><button id="snap" class="on">Сетка 0,5</button></div>
+<div class="overlay camera"><button id="frame" title="В центре · F">◎ Фокус</button><button id="home">⌂</button></div>
+<div class="overlay hints">ЛКМ · обзор &nbsp; ПКМ · панорама &nbsp; Колесо · зум</div>
+<div class="overlay axes"><b>X</b> <b>Y</b> <b>Z</b> &nbsp; метры</div>
+<div id="hud" hidden><span id="mission"></span><span id="cross">+</span><span id="help">WASD · движение &nbsp; Мышь · обзор &nbsp; Esc · выход</span><button id="back">В редактор</button></div><div id="msg" hidden></div></div>
+<aside id="right">
+<div id="editor" class="panel"><section><p class="eyebrow">ИНСПЕКТОР</p><div id="props"></div></section>
+<section><p class="eyebrow">ВИД СЦЕНЫ</p><label>Качество<select id="quality"><option value="0">Экономия</option><option value="1" selected>Баланс</option><option value="2">Высокое</option></select></label>
+<label>Динамические тени<input id="shadows" type="checkbox" checked></label><label>Сетка<input id="grid" type="checkbox" checked></label>
+<label>Экспозиция<input type="range" min=".5" max="2.2" step=".05" value="1.25" id="exposure"></label>
+<label>Туман<input id="fog" type="range" min="0" max="0.05" step=".001" value=".013"></label>
+<label>Солнце<input id="sun" type="range" min="0" max="7" step=".1" value="3.2"></label>
+<label>Азимут<input id="angle" type="range" min="-180" max="180" step="1" value="-49"></label>
+<label>Фоновый свет<input id="ambient" type="range" min="0" max="4" step=".05" value="1.35"></label>
+<label>Цвет неба<input id="sky" type="color" value="#1e293b"></label></section>
+<section><p class="eyebrow">КАМЕРА ИГРОКА</p>
+<label>Угол обзора<input id="fov" type="range" min="48" max="105" step="1" value="74"></label>
+<label>Покачивание<input id="bob" type="range" min="0" max=".1" step=".005" value=".02"></label>
+<label>Скорость ходьбы<input id="speed" type="range" min="1" max="10" step=".1" value="4.7"></label></section>
+<section><p class="eyebrow">ПРОВЕРКА КАРТЫ</p><div id="checks"></div></section></div>
+<div id="code" class="panel" hidden><section><p class="eyebrow">СЦЕНА · JSON</p><p>Координаты центра в метрах. Ось Y вверх. Угол yaw в градусах.</p><textarea id="json" spellcheck="false"></textarea><button class="main" id="apply">Применить JSON</button><button id="copy">Копировать контекст</button></section></div>
+<div id="ai" class="panel" hidden><section><p class="eyebrow">АГЕНТ СЦЕНЫ</p><select id="provider"><option value="local">Локальный конструктор</option></select>
+<div id="remote" hidden><input id="url" aria-label="Адрес API"><input id="model" placeholder="Модель"><input id="key" type="password" placeholder="Ключ API · только в памяти" autocomplete="off"></div>
+<p id="info">Шаблон без ИИ. Задайте число ядер, тему «лёд» или «Марс», тип «лабиринт».</p>
+<textarea id="prompt">Ледяной лабиринт, 4 ядра</textarea>
+<label id="visionLabel" hidden>Передать снимок<input id="vision" type="checkbox"></label>
+<button id="ask" class="main">Подготовить сцену</button><div id="proposal" hidden><pre id="diff"></pre><div class="row"><button id="accept" class="main">Применить</button><button id="reject">Отклонить</button></div></div></section>
+<section><p class="eyebrow">MCP · CODEX / CLAUDE / CURSOR</p><p>Локальный агент сможет читать карту и предлагать правки. Снимок передаётся по отдельному выбору.</p><label>Открыть доступ<input type="checkbox" id="mcp"></label><label>Снимок сцены<input type="checkbox" id="mcpImage"></label><button id="sync">Обновить контекст</button><pre id="config"></pre></section></div>
+<div id="logs" class="panel" hidden><section><p class="eyebrow">ЖУРНАЛ ИГРОВОЙ КАРТЫ</p><p>Откройте scene_*.jsonl из папки save. В порте ось Z направлена вверх. Сводка остаётся на компьютере.</p><input id="logFile" type="file" accept=".jsonl"><input id="query" placeholder="#ID, имя, модель, воздух, связи"><div class="row"><button id="find">Найти</button><button id="latest">Последний лог</button><button id="copylog">Копия</button></div><pre id="cards"></pre></section></div>
+</aside></main>
+<footer><span id="status">Загрузка…</span><span id="perf"></span></footer>
+<input hidden id="loadfile" type="file" accept=".json,.dimo"><input hidden id="assetfile" type="file" multiple>
+<dialog id="launch"><h2>Dimobox HR Redux <small>PC · β37</small></h2><p>Окно 1600 × 900. Архивы читаются из установленной игры.</p>
+<label>Графика<select id="preset"><option value="original">Из игры</option><option value="auto">Авто</option><option value="eco">Экономия</option><option value="atom">Atom с отражениями</option><option value="balanced">Баланс</option><option value="high">Высокое</option><option value="rain">Ночной дождь</option></select></label>
+<label>Сложность<select id="balance"><option value="redux">Новый баланс</option><option value="story">Сюжет</option><option value="classic">Исходные параметры</option><option value="challenge">Испытание</option></select></label>
+<label>Подробный журнал скриптов<input id="trace" type="checkbox" checked></label>
+<div class="row"><button id="cancel">Отмена</button><button id="run" class="main">Запустить</button></div></dialog>
+<script id="pack" type="application/json">null</script><script type="module">/*BUNDLE*/</script></body></html>

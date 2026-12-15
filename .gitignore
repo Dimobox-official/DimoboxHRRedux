@@ -15,3 +15,7 @@ keystore.properties
 pc_arch_*.bin
 save/
 shots/
+pc/build-clang/
+pc/build-x86/
+build-desktop/
+release_beta37/

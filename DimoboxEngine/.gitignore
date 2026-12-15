@@ -1,0 +1,14 @@
+node_modules/
+.bridge/
+Materials/
+Benchmarks/
+Examples/
+Editor.html
+test-output/
+*.log
+*.env
+.env*
+*.exe
+*.dimo
+*.dimoboxmodel
+*.dimo8
