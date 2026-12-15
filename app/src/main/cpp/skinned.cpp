@@ -52,7 +52,8 @@ static GLuint gameCube(const Archives& A, const std::string& name) {
     GLuint t = 0;
     std::string p = A.findTexture(key);
     std::vector<uint8_t> d; Image f[6];
-    if (!p.empty() && A.read(p, d) && decodeDDSCube(d, f, 128)) {
+    const bool loaded = !p.empty() && A.read(p, d);
+    if (loaded && decodeDDSCube(d, f, 128)) {
         glGenTextures(1, &t); glBindTexture(GL_TEXTURE_CUBE_MAP, t);
         for (int i = 0; i < 6; i++)
             glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGBA8, f[i].w, f[i].h, 0, GL_RGBA, GL_UNSIGNED_BYTE, f[i].rgba.data());
@@ -63,7 +64,9 @@ static GLuint gameCube(const Archives& A, const std::string& name) {
         glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
         glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
-    } else LOGI("envmap missing: %s", name.c_str());
+    } else if (p.empty()) LOGI("envmap missing: %s", name.c_str());
+    else if (!loaded) LOGI("envmap read failed: %s", p.c_str());
+    else LOGI("envmap not a supported DDS cubemap: %s", p.c_str());
     g_cube[key] = t;
     return t;
 }

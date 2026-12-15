@@ -26,6 +26,9 @@
 #include "collision.h"
 #include "script.h"
 #include "game.h"
+#include "view_motion.h"
+#include <cstdlib>
+static float frandM() { return (float)std::rand() / (float)RAND_MAX; } // VR effects
 #include "hud.h"
 #include "audio.h"
 #include "menu.h"
@@ -52,7 +55,6 @@ static void perspective(float fovy, float asp, float n, float f, float* m) {
     memset(m, 0, 64);
     m[0] = t / asp; m[5] = t; m[10] = (f + n) / (n - f); m[11] = -1; m[14] = 2 * f * n / (n - f);
 }
-static float frandM() { return (float)rand() / (float)RAND_MAX; }
 // мышь в захвате (MainActivity.nativeMouse, поток интерфейса Android): смещения копятся до кадра
 #include <atomic>
 #include <thread>
@@ -178,7 +180,6 @@ struct App {
     int useEnt = -1;                    // кнопка рядом — значок «использовать»
     bool upgradeOpen = false;
     int upgradeSel = 0;
-    int upgradeEnt = -1;
     std::string upgradeNotice;
     float upgradeNoticeUntil = 0;
     struct StoryLine { std::string text, title, description, speaker, voice; int subtitleEnt = -1; };
@@ -186,8 +187,6 @@ struct App {
     StoryLine story;
     float storyAge = 0.f, storyRemaining = 0.f;
     int storyVoiceId = 0;
-    float uiVP[16] = {}, uiV[16] = {};
-    bool uiViewValid = false;
     float renderScale = 0.7f;            // доля разрешения для 3D (Настройка -> Графика)
     bool fboFail = false;
     GLuint depthProg[2]={}, depthVao=0, depthTex=0, depthOut=0, depthFbo=0;
@@ -216,7 +215,8 @@ struct App {
     float cam[3] = {0, 0, 0}, yaw = 0, pitch = 0;
     bool fast = false, fly = false, jumpReq = false;
     // ощущение движения: покачивание, приземление, рывок, крен при стрейфе, тряска
-    float bobT = 0, bobAmp = 0, landOff = 0, landVel = 0, roll = 0, dashT = 0, dashCd = 0, dashDir[2] = {0, 0}, fovKick = 0;
+    ViewMotion motion;
+    float dashT = 0, dashCd = 0, dashDir[2] = {0, 0}, fovKick = 0;
     bool dashReq = false;
     // бег (player.nut: SprintSpeed 1.25, Stamina 3 с, StaminaRegenPerSec 0.5, StaminaRegenCooldown 0.2): стик вперёд за кольцо
     bool sprint = false; float stamina = 3.f, staminaCd = 0;
@@ -244,15 +244,27 @@ static bool upgradeMachine(const App& a, int ent) {
     for (char& c : s) c = (char)tolower((unsigned char)c);
     return s.find("upgrade_machine") != std::string::npos;
 }
+static void openTerminal(App& a) {
+    if (!a.gameOk || !a.menuOk || !a.menu.uiFont().ok()) return;
+    a.upgradeOpen = true; a.upgradeSel = 0; a.upgradeNoticeUntil = 0;
+    LOGI("terminal: open, xp=%.0f tiers=%d/%d/%d",a.game.xp,a.game.upgradeLevel[0],a.game.upgradeLevel[1],a.game.upgradeLevel[2]);
+}
 static void useInteract(App& a) {
     if (a.useEnt < 0) return;
-    if (a.gameOk && upgradeMachine(a, a.useEnt)) { a.upgradeOpen = true; a.upgradeSel = 0; a.upgradeEnt = a.useEnt; return; }
+    if (a.gameOk && upgradeMachine(a, a.useEnt)) { openTerminal(a); return; }
     a.world.use(a.useEnt);
 }
 static void buyUpgrade(App& a, int index) {
-    if (a.game.purchaseUpgrade(index)) a.upgradeNotice = "УЛУЧШЕНИЕ УСТАНОВЛЕНО";
-    else if (index >= 0 && index < 3 && a.game.upgradeLevel[index] >= 4) a.upgradeNotice = "МАКСИМАЛЬНЫЙ УРОВЕНЬ";
-    else a.upgradeNotice = "НЕДОСТАТОЧНО XP";
+    if (index < 0 || index >= 3) return;
+    const bool en = a.menu.flags.lang == 1;
+    const bool first = !a.game.slotThreeAvailable();
+    if (a.game.purchaseUpgrade(index)) {
+        if (first) a.upgradeNotice = en ? "Upgrade installed. Slot 3 unlocked" : "Улучшение установлено. Слот 3 открыт";
+        else a.upgradeNotice = en ? "Upgrade installed" : "Улучшение установлено";
+    } else if (a.game.upgradeLevel[index] >= Game::upgradeMax)
+        a.upgradeNotice = en ? "Maximum tier reached" : "Достигнут максимальный уровень";
+    else a.upgradeNotice = std::string(en ? "Need another " : "Не хватает ") +
+        std::to_string((int)ceilf(a.game.upgradeCost(index) - a.game.xp)) + " XP";
     a.upgradeNoticeUntil = a.time + 2.2f;
 }
 // кнопки: 0 — следующий уровень (слева вверху), 1 — прыжок, 2 — ходьба/полёт, 3 — бег (справа)
@@ -1356,6 +1368,8 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
 #endif
         if (a.menu.flags.noEnemies) a.spawns.clear();
         a.game.god = a.menu.flags.god; a.game.infAmmo = a.menu.flags.infAmmo;
+        a.game.setUnlockAll(a.menu.flags.unlockAll);
+        a.upgradeOpen = false;
         a.game.loadWaypoints(a.A, p);
         a.game.startLevel(a.spawns, a.pickups, a.drops);
         a.game.startMusic(a.A, a.combatMusic, a.ambientMusic, a.combatAfter);
@@ -1633,6 +1647,8 @@ static std::string levelDirName(const std::string& p) {   // data/levels/level2/
 }
 // загрузка уровня с экраном загрузки: intro — ролик before_<уровень> (из меню), иначе loading_N (после смерти)
 static void beginLoad(App& a, bool intro) {
+    a.motion = ViewMotion{};
+    a.dashT = a.dashCd = a.fovKick = 0;
     if (a.gameOk) { a.game.stopSounds(); a.game.stopMusic(); }
     if (a.storyVoiceId) a.mixer.stopVoice(a.storyVoiceId);
     a.storyVoiceId = 0;
@@ -1677,6 +1693,88 @@ static void termGL(App& a) {
 static void uiRect(App& a, float x, float y, float w, float h, float r, float g, float b, float al, float shape) {
     glUniform4f(a.uRect, x, y, w, h); glUniform4f(a.uColor, r, g, b, al); glUniform1f(a.uShape, shape);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+// Coordinates are in panel heights, shared by drawing, hover and touch.
+struct TerminalLayout {
+    float x, y, s;
+    TerminalLayout(float width, float height) {
+        s = std::min(height * .84f, width / 1.60f);
+        x = (width - 1.48f * s) * .5f;
+        y = (height - s) * .5f;
+    }
+    static float row(int i) { return .208f + i * .17f; }
+    int hit(float px, float py) const {
+        if (s <= 0) return -1;
+        px = (px - x) / s; py = (py - y) / s;
+        if (px < .04f || px > 1.44f) return -1;
+        for (int i = 0; i < 3; ++i) if (py >= row(i) && py <= row(i) + .153f) return i;
+        return py >= .85f && py <= .97f && px >= 1.03f ? 3 : -1;
+    }
+};
+
+static void drawTerminal(App& a) {
+    TerminalLayout panel(a.W, a.H);
+    Game& g = a.game;
+    bool en = a.menu.flags.lang == 1;
+    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(a.uiProg); glBindVertexArray(a.uiVao);
+    glUniform2f(a.uScreen, (float)a.W, (float)a.H);
+    auto rect = [&](float x, float y, float w, float h, float r, float green, float b) {
+        uiRect(a,panel.x+x*panel.s,panel.y+y*panel.s,w*panel.s,h*panel.s,r,green,b,.96f,0);
+    };
+    uiRect(a,0,0,(float)a.W,(float)a.H,.01f,.025f,.045f,.54f,0);
+    rect(0,0,1.48f,1,.022f,.071f,.10f);
+    rect(0,0,1.48f,.009f,.2f,.81f,1.f);
+    rect(1.03f,.85f,.41f,.12f,.09f,.21f,.27f);
+    for (int i=0; i<3; ++i) {
+        float y = panel.row(i);
+        bool sel = i == a.upgradeSel;
+        rect(.04f,y,1.4f,.153f,sel?.085f:.05f,sel?.25f:.135f,sel?.33f:.18f);
+        if (sel) rect(.04f,y,.009f,.153f,1,.55f,.13f);
+        for (int j=0; j<Game::upgradeMax; ++j) {
+            bool bought = j < g.upgradeLevel[i];
+            rect(.51f+j*.124f,y+.062f,.113f,.031f,bought?.2f:.04f,bought?.91f:.09f,bought?.73f:.12f);
+        }
+    }
+    Font& font = a.menu.uiFont();
+    const float matrix[16] = {2.f/a.W,0,0,0, 0,2.f/a.H,0,0, 0,0,-1,0, -1,-1,0,1};
+    auto label = [&](const std::string& str, float x, float y, float width, float h,
+                     float r, float green, float b, int align = 0) {
+        float px = h*panel.s;
+        px *= std::min(1.f,width*panel.s/std::max(1.f,font.width(str,px)));
+        font.draw(matrix,str,panel.x+x*panel.s,a.H-panel.y-y*panel.s,px,r,green,b,1,align);
+    };
+    label(en?"UPGRADE TERMINAL":"ТЕРМИНАЛ УЛУЧШЕНИЙ",.05f,.04f,.97f,.073f,.62f,.91f,1);
+    label(std::to_string((int)g.xp)+" XP",1.4f,.035f,.38f,.079f,.34f,1,.72f,2);
+    label(std::string(en?"Installed  ":"Установлено  ")+std::to_string(g.totalUpgrades())+" / 12",
+          .055f,.129f,.52f,.047f,.72f,.81f,.86f);
+    const char* status = a.menu.flags.unlockAll ? (en?"Cheat active / All slots open":"Чит активен / Все слоты открыты") :
+        g.slotThreeAvailable() ? (en?"Slot 3 unlocked":"Слот 3 открыт") :
+        (en?"First upgrade opens slot 3":"Первое улучшение откроет слот 3");
+    label(status,1.4f,.129f,.84f,.047f,.88f,.76f,.48f,2);
+    for (int i=0; i<3; ++i) {
+        float y = panel.row(i);
+        int level = g.upgradeLevel[i];
+        bool full = level >= Game::upgradeMax;
+        bool enough = g.xp >= g.upgradeCost(i);
+        std::string title = i == 0 ? "1    CLN" : i == 1 ? "2    NRG" : (en?"3    Armor":"3    Броня");
+        label(title,.085f,y+.016f,.40f,.066f,.91f,.96f,1);
+        std::string detail = i < 2 ? std::string(en?"Modes  ":"Режимы  ")+std::to_string(g.availableModes(i))+" / 5" :
+            std::string(en?"Capacity  ":"Вместимость  ")+std::to_string((int)g.maxArmor());
+        label(detail,.087f,y+.086f,.4f,.044f,.53f,.8f,.94f);
+        std::string cost = full ? (en?"MAX":"МАКС.") : std::to_string(g.upgradeCost(i))+" XP";
+        label(cost,1.393f,y+.043f,.33f,.066f,full||enough?.38f:1,full||enough?.94f:.65f,.56f,2);
+    }
+    std::string hint;
+    if (a.time < a.upgradeNoticeUntil) hint = a.upgradeNotice;
+    else if (g.upgradeLevel[a.upgradeSel] >= Game::upgradeMax) hint = en?"Maximum tier reached":"Достигнут максимальный уровень";
+    else if (a.upgradeSel == 2) hint = en?"Next tier   +15 armor capacity":"Следующий уровень   +15 к запасу брони";
+    else if (!a.menu.flags.unlockAll) hint = en?"Next tier   +1 mode":"Следующий уровень   +1 режим";
+    else hint = en?"All modes open. Purchases still cost XP":"Все режимы открыты. Покупки расходуют XP";
+    label(hint,.065f,.744f,1.34f,.055f,1,.75f,.39f);
+    label(en?"Enter / X   Buy     1-3   Quick buy":"Enter / X   Купить     1-3   Быстрая покупка",.065f,.883f,.91f,.048f,.75f,.87f,.95f);
+    label(en?"Esc / B   Close":"Esc / B   Выйти",1.235f,.882f,.36f,.051f,.85f,.96f,1,1);
 }
 
 // eye: Cardboard — рисуем в кадр одного глаза (FBO fbW x fbH) только панели на оружии и экранный HUD, без кнопок/крови
@@ -1755,11 +1853,20 @@ static void drawUI(App& a, float progress, bool eye = false) {
         }
 #endif
     }
-    if (a.gameOk && a.useEnt >= 0) {   // «использовать»: голубая рамка с ладонью-точкой, мигает
+    if (a.gameOk && a.useEnt >= 0 && !a.upgradeOpen && !eye) {
         float r[4]; btnRect(a, 7, r);
+        if (a.menuOk && a.menu.uiFont().ok()) {
+#ifdef HR_PC
+            a.hud.drawUse(a.W, a.H, a.menu, a.W * .5f, a.H * .60f, a.time);
+#else
+            a.hud.drawUse(a.W, a.H, a.menu, r[0] + r[2] * .5f, r[1] + r[3] * .5f, a.time);
+#endif
+            glUseProgram(a.uiProg); glBindVertexArray(a.uiVao);
+        } else {
         float pulse = 0.45f + 0.25f * sinf(a.time * 6.f);
         uiRect(a, r[0], r[1], r[2], r[3], 0.3f, 0.85f, 1.0f, pulse, 2);
         uiRect(a, r[0] + r[2] * 0.3f, r[1] + r[3] * 0.3f, r[2] * 0.4f, r[3] * 0.4f, 0.6f, 0.95f, 1.0f, 0.85f, 1);
+        }
     }
 #ifndef HR_PC
     if (a.gameOk && !a.fly) {
@@ -1789,92 +1896,10 @@ static void drawUI(App& a, float progress, bool eye = false) {
         if (i == 0) uiRect(a, r[0] + r[2] * 0.3f, r[1] + r[3] * 0.3f, r[2] * 0.4f, r[3] * 0.4f, 0.2f, 0.75f, 1.0f, 0.8f, 0);
     }
 #endif
-    if (a.upgradeOpen && a.menuOk && a.menu.uiFont().ok() && a.uiViewValid) {
-        // Панель рисуется в мире перед станцией, в базисе камеры. Так она сохраняет перспективу и
-        // одинаковую ориентацию текста в обычном режиме и в стереокадре.
-        // Матрицы OpenGL хранят базис камеры по столбцам.
-        float right[3] = {a.uiV[0], a.uiV[4], a.uiV[8]};
-        float up[3] = {a.uiV[1], a.uiV[5], a.uiV[9]};
-        float fwd[3] = {-a.uiV[2], -a.uiV[6], -a.uiV[10]};
-        float c[3];
-        if (a.upgradeEnt >= 0 && a.upgradeEnt < (int)a.world.ents.size()) {
-            const Ent& E = a.world.ents[a.upgradeEnt];
-            c[0] = E.m[12] - fwd[0] * 0.18f;
-            c[1] = E.m[13] - fwd[1] * 0.18f;
-            c[2] = E.m[14] + 1.45f - fwd[2] * 0.18f;
-        } else {
-            c[0] = a.cam[0] + fwd[0] * 0.9f; c[1] = a.cam[1] + fwd[1] * 0.9f; c[2] = a.cam[2] + fwd[2] * 0.9f;
-        }
-        float M[16] = {right[0], right[1], right[2], 0, up[0], up[1], up[2], 0, fwd[0], fwd[1], fwd[2], 0, c[0], c[1], c[2], 1}, T[16];
-        mul(a.uiVP, M, T);
-        glEnable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        Font& F = a.menu.uiFont();
-        F.draw(T, "ТЕРМИНАЛ УЛУЧШЕНИЙ", -0.69f, 0.43f, 0.09f, 0.45f, 0.88f, 1.f, 1.f, 1);
-        const char* names[3] = {"Мощность CLN", "Мощность NRG", "Броня +15"};
-        for (int i = 0; i < 3; i++) {
-            char line[160];
-            if (a.game.upgradeLevel[i] >= 4) snprintf(line, sizeof line, "%s   МАКС.", names[i]);
-            else snprintf(line, sizeof line, "%s   УР. %d   %d XP", names[i], a.game.upgradeLevel[i], a.game.upgradeCost(i));
-            F.draw(T, line, -0.67f, 0.20f - i * 0.14f, 0.075f, i == a.upgradeSel ? 0.75f : 0.56f, 0.92f, 1.f, i == a.upgradeSel ? 1.f : 0.82f, 0);
-        }
-        char xpLine[80]; snprintf(xpLine, sizeof xpLine, "ОПЫТ: %.0f XP", a.game.xp);
-        F.draw(T, xpLine, -0.67f, -0.29f, 0.08f, 0.25f, 0.95f, 0.75f, 1.f, 0);
-        if (a.time < a.upgradeNoticeUntil) F.draw(T, a.upgradeNotice, -0.67f, -0.40f, 0.062f, 1.f, 0.65f, 0.25f, 1.f, 0);
-        F.draw(T, "Enter / X: купить     Esc / B: выйти", -0.67f, -0.51f, 0.052f, 0.68f, 0.82f, 0.88f, 0.95f, 0);
-        glDepthMask(GL_TRUE); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    }
-    if (!a.inMenu && !a.loadPending && a.menuOk && a.menu.uiFont().ok() && a.storyRemaining > 0.f) {
-        Font& font = a.menu.uiFont();
-        const float h = (float)a.H;
-        const float width = std::min(a.W * 0.63f, h * 0.72f);
-        const float pad = h * 0.012f, icon = h * 0.068f;
-        const float textSize = h * 0.032f;
-        const float textWidth = width - icon - 4 * pad;
-        const float fade = std::max(0.f, std::min({1.f, a.storyAge / 0.25f, a.storyRemaining / 0.28f}));
-        const float ease = fade * fade * (3.f - 2.f * fade);
-        const float x = a.W - width - 2 * pad + (1.f - ease) * width * 0.16f;
-        const float y = h * 0.09f;
-        auto localized = [&](const std::string& value) {
-            const std::string key = value.rfind("LOC:", 0) == 0 ? value.substr(4) : value;
-            return a.menu.text(key, key.c_str());
-        };
-        std::string title = localized(a.story.title);
-        if (title.empty()) title = a.menu.flags.lang ? "COMMS" : "СВЯЗЬ";
-        std::string body = localized(a.story.description.empty() ? a.story.text : a.story.description);
-        std::istringstream input(body);
-        std::vector<std::string> rows;
-        std::string row, word;
-        while (input >> word) {
-            const std::string joined = row.empty() ? word : row + " " + word;
-            if (!row.empty() && font.width(joined, textSize) > textWidth) {
-                rows.push_back(std::move(row));
-                row = word;
-            } else row = joined;
-        }
-        if (!row.empty()) rows.push_back(std::move(row));
-        const float height = std::max(icon + 2 * pad, 3 * pad + (rows.size() + 1) * textSize);
-        glUseProgram(a.uiProg); glBindVertexArray(a.uiVao);
-        glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND);
-        uiRect(a, x, y, width, height, 0.029f, 0.042f, 0.058f, 0.94f * ease, 0);
-        uiRect(a, x, y, width, pad * 0.17f, 0.38f, 0.76f, 0.92f, ease, 0);
-        uiRect(a, x + pad, y + pad, icon, icon, 0.09f, 0.19f, 0.27f, ease, 0);
-        const bool prof = lower(a.story.speaker).find("prof") != std::string::npos;
-        const float wave = 0.5f + 0.5f * sinf(a.storyAge * 29.f);
-        const float tint = prof ? 0.75f : 0.32f;
-        const float cx = x + pad + icon / 2, cy = y + pad + icon / 2;
-        uiRect(a, cx - icon * 0.17f, cy - icon * 0.29f, icon * 0.34f, icon * 0.38f, tint, 0.69f, 0.82f, ease, 0);
-        uiRect(a, cx - icon * 0.31f, cy + icon * 0.12f, icon * 0.62f, icon * 0.15f, tint, 0.69f, 0.82f, ease, 0);
-        uiRect(a, cx - icon * 0.12f, cy - icon * 0.13f, icon * 0.24f, icon * (0.028f + 0.04f * wave), 0.05f, 0.13f, 0.22f, ease, 0);
-        const float matrix[16] = {2.f / a.W, 0, 0, 0, 0, 2.f / a.H, 0, 0, 0, 0, -1, 0, -1, -1, 0, 1};
-        const float tx = x + icon + 2 * pad;
-        float baseline = h - y - pad * 1.6f - textSize * 0.6f;
-        auto drawLine = [&](const std::string& line, float red, float green, float blue) {
-            const float size = textSize * std::min(1.f, textWidth / std::max(1.f, font.width(line, textSize)));
-            font.draw(matrix, line, tx, baseline, size, red, green, blue, ease, 0);
-            baseline -= textSize;
-        };
-        drawLine(title, 0.43f, 0.84f, 1.f);
-        for (const auto& line : rows) drawLine(line, 0.92f, 0.95f, 0.98f);
+    if (a.upgradeOpen && a.menuOk && a.menu.uiFont().ok()) drawTerminal(a);
+    if (!a.inMenu && !a.loadPending && !a.upgradeOpen && a.menuOk && a.storyRemaining > 0.f) {
+        a.hud.drawStory(a.W, a.H, a.menu, a.story.title, a.story.description.empty() ? a.story.text : a.story.description,
+                        a.story.speaker, a.storyAge, a.storyRemaining, a.story.subtitleEnt >= 0);
     }
     glBindVertexArray(0); glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
 }
@@ -2356,6 +2381,10 @@ static void frame(App& a) {
         }
         if (act.type == MenuAction::Exit) { LOGI("menu: exit"); ANativeActivity_finish(a.app->activity); }
         else if (act.type == MenuAction::Resume && a.level) {
+            if (a.gameOk) {
+                a.game.god = a.menu.flags.god; a.game.infAmmo = a.menu.flags.infAmmo;
+                a.game.setUnlockAll(a.menu.flags.unlockAll);
+            }
             a.inMenu = false; a.last = std::chrono::steady_clock::now();
             a.mixer.holdAll(false);
             LOGI("menu: продолжить игру");
@@ -2507,6 +2536,7 @@ static void frame(App& a) {
         a.player.speedMul = a.sprint ? 1.25f : 1.f;
         if (a.sprint && a.dashT <= 0) a.fovKick += (0.45f - a.fovKick) * std::min(1.f, dt * 5);   // SprintFovMultiplier
         bool wasAir = !a.player.onGround; float vz0 = a.player.vel[2];
+        const float ox=a.player.pos[0], oy=a.player.pos[1], oz=a.player.pos[2];
         a.player.update(a.level->col, dt, wish, true, a.jumpReq);
         stuckWatch(a, wish, dt);
         // приземление: Fall_SoftLanding 5 м/с, Fall_HardLanding 15 м/с — камера проседает и пружинит
@@ -2514,37 +2544,30 @@ static void frame(App& a) {
             float k = std::min(1.f, (-vz0 - 5.f) / 10.f);
             // Fall_HardLanding: герой приседает и упирается рукой в землю (full_jump_landing_hard1)
             bool hard = vz0 <= -15.f && a.gameOk && a.game.startHardLanding();
-            a.landVel -= hard ? 0.f : 1.2f + 2.8f * k;
+            a.motion.land(k, hard);
             if (a.gameOk) a.game.playLand(k);
         }
-        a.landVel += (-a.landOff * 90.f - a.landVel * 14.f) * dt;   // пружина
-        a.landOff += a.landVel * dt;
-        a.landOff = std::max(-0.35f, std::min(0.1f, a.landOff));
-        // покачивание при ходьбе
-        float hs = sqrtf(a.player.vel[0] * a.player.vel[0] + a.player.vel[1] * a.player.vel[1]);
-        float target = a.player.onGround && a.dashT <= 0 ? std::min(1.f, hs / 9.f) : 0.f;
-        a.bobAmp += (target - a.bobAmp) * std::min(1.f, dt * 8);
-        a.bobT += dt * (4.f + hs * 0.75f);
-        // крен при стрейфе (EnableStrafeCameraRoll, CameraRollMax)
+        const float dx=a.player.pos[0]-ox, dy=a.player.pos[1]-oy;
         float side = a.player.vel[0] * right[0] + a.player.vel[1] * right[1];
-        const float strafe = std::max(-1.f, std::min(1.f, side / 5.5f));
-        const float lean = a.player.onGround && a.dashT <= 0 ? -strafe * 0.037f : 0.f;
-        a.roll += (lean - a.roll) * std::min(1.f, dt * 8);
+        auto& m = a.motion;
+        const bool step = m.advance(dt,sqrtf(dx*dx+dy*dy),a.player.pos[2]-oz,side,
+                                    a.player.onGround,wasAir,a.dashT>0);
+        if (step && a.gameOk) a.game.playStep();
         if (a.player.pos[2] < a.level->bmin[2] - 50.f) { beginLoad(a, false); return; }   // упал за карту
         a.cam[0] = a.player.pos[0]; a.cam[1] = a.player.pos[1]; a.cam[2] = a.player.pos[2] + Player::eye;
         {
-            // Плавное покачивание по шагам ближе к короткому циклу оригинальной камеры.
-            float bz = fabsf(sinf(a.bobT)) * 0.028f * a.bobAmp, bx = cosf(a.bobT) * 0.012f * a.bobAmp * a.menu.flags.cameraBob;
+            const float strength = a.cardboard ? 0.f : a.menu.flags.cameraBob;
+            const float bx = m.side * strength;
             a.cam[0] += right[0] * bx; a.cam[1] += right[1] * bx;
-            a.cam[2] += (bz - 0.02f * a.bobAmp + a.landOff) * a.menu.flags.cameraBob;
+            a.cam[2] += m.height * strength;
             if (a.gameOk) {
-                const float swing = sinf(a.bobT);
-                a.game.bob[0] = swing * 0.022f * a.bobAmp;
-                a.game.gaitYaw = swing * 0.028f * a.bobAmp + a.roll * 0.45f;
-                a.game.gaitRoll = -swing * 0.034f * a.bobAmp + a.roll * 0.65f;
+                const float swing = sinf(m.phase - .42f);
+                a.game.bob[0] = swing * 0.022f * m.amp;
+                a.game.gaitYaw = swing * 0.028f * m.amp + m.roll * 0.45f;
+                a.game.gaitRoll = -swing * 0.034f * m.amp + m.roll * 0.65f;
                 // оружие не прижимается к игроку: назад уходит только на рывке, на бегу — чуть вперёд и вниз
                 a.game.bob[1] = (a.dashT > 0 ? -0.012f : 0.f) + (a.sprint ? 0.012f : 0.f);
-                a.game.bob[2] = (1.f - swing * swing) * 0.013f * a.bobAmp + a.landOff * 0.25f - (a.sprint ? 0.004f : 0.f);
+                a.game.bob[2] = (1.f - swing * swing) * 0.013f * m.amp + m.drop * 0.25f - (a.sprint ? 0.004f : 0.f);
             }
         }
         a.mixer.listener(a.cam, fwd);
@@ -2615,18 +2638,23 @@ static void frame(App& a) {
             float sh = a.gameOk && !a.fly ? a.game.shake * quality.cameraShake : 0.f;
             float rk = a.gameOk && !a.fly ? a.game.recoil * a.game.recoil * 0.02f : 0.f;   // отдача подбрасывает взгляд
             float kY = a.gameOk && !a.fly ? a.game.kickY : 0.f, kP = a.gameOk && !a.fly ? a.game.kickP : 0.f;
-            float sy = a.yaw + lYaw + kY + (frandM() - 0.5f) * sh * 0.03f, sp = std::max(-1.55f, std::min(1.55f, a.pitch + lPitch + rk + kP + (frandM() - 0.5f) * sh * 0.03f));
+            const float t = a.motion.clock;
+            const float pitchMotion = a.fly || a.cardboard ? 0.f : a.motion.pitch * quality.cameraBob;
+            if (a.cardboard) sh = 0;
+            const float sy = a.yaw + lYaw + kY + sh*(.006f*sinf(t*51)+.003f*sinf(t*97));
+            const float sp = std::max(-1.55f, std::min(1.55f, a.pitch + lPitch + rk + kP + pitchMotion +
+                                                    sh*(.007f*sinf(t*63)+.003f*cosf(t*103))));
             float vf[3] = {cosf(sp) * cosf(sy), cosf(sp) * sinf(sy), sinf(sp)};
             if (landView) { float p2 = std::max(-1.55f, std::min(1.55f, a.pitch + lPitch)), y2 = a.yaw + lYaw; viewF[0] = cosf(p2) * cosf(y2); viewF[1] = cosf(p2) * sinf(y2); viewF[2] = sinf(p2); }
             lookDir(a.cam, vf, V);
-            float rl = a.fly ? 0.f : (a.roll + lRoll) * quality.cameraRoll + (a.gameOk ? a.game.kickR : 0.f) + (frandM() - 0.5f) * sh * 0.01f;
+            float rl = a.fly || a.cardboard ? 0.f : (a.motion.roll + lRoll) * quality.cameraRoll +
+                       (a.gameOk ? a.game.kickR : 0.f) + sinf(t*43) * sh * .004f;
             if (fabsf(rl) > 1e-5f) {   // крен: поворот вида вокруг оси взгляда
                 float c = cosf(rl), sn = sinf(rl), Rz[16] = {c, sn, 0, 0, -sn, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, T[16];
                 mul(Rz, V, T); memcpy(V, T, 64);
             }
         }
         mul(P, V, VP);
-        memcpy(a.uiVP, VP, 64); memcpy(a.uiV, V, 64); a.uiViewValid = true;
         frustum(VP, pl);
         int drawn, tris;
         {   // вспышка выстрела — источник света на стенах и на оружии (CLN — оранжевая, NRG — голубая)
@@ -2721,6 +2749,10 @@ static void frame(App& a) {
 #ifdef HR_PC
     if (getenv("HR_SMOKE") && a.level && a.level->ready() && a.gameOk) {
         static int frames = 0;
+        if (frames == 0) {
+            const char* ui = getenv("HR_TEST_UI");
+            if (ui && !strcmp(ui,"terminal")) openTerminal(a);
+        }
         if (++frames == 12) {
             LOGI("smoke: game ready, %d frames, GL=%x, scale=%.2f", frames, glGetError(), a.renderScale);
             ANativeActivity_finish(a.app->activity);
@@ -2823,7 +2855,7 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
         case AKEYCODE_CTRL_LEFT: case AKEYCODE_CTRL_RIGHT: case AKEYCODE_ALT_LEFT: case AKEYCODE_C: if (first) a.dashReq = true; break;
         case AKEYCODE_E: case AKEYCODE_F: if (first && a.useEnt >= 0) useInteract(a); break;
         case AKEYCODE_G: if (first && a.gameOk) a.game.toggleFlashlight(); break;
-        case AKEYCODE_U: if (first && a.gameOk) { a.upgradeOpen = true; a.upgradeSel = 0; a.upgradeEnt = upgradeMachine(a, a.useEnt) ? a.useEnt : -1; } break;
+        case AKEYCODE_U: if (first) openTerminal(a); break;
         case AKEYCODE_V:   // ноклип: полёт сквозь стены (в VR — как L3)
             if (first) toggleNoclip(a);
             break;
@@ -2852,6 +2884,11 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
         if ((src & AINPUT_SOURCE_MOUSE) == AINPUT_SOURCE_MOUSE && (c0 == AMOTION_EVENT_ACTION_HOVER_MOVE || c0 == AMOTION_EVENT_ACTION_SCROLL
             || c0 == AMOTION_EVENT_ACTION_HOVER_ENTER || c0 == AMOTION_EVENT_ACTION_HOVER_EXIT)) {
             if (c0 == AMOTION_EVENT_ACTION_HOVER_MOVE && a.inMenu && a.menuOk) a.menu.hover(cbMenuX(a, AMotionEvent_getX(ev, 0)), AMotionEvent_getY(ev, 0));
+            else if (c0 == AMOTION_EVENT_ACTION_HOVER_MOVE && a.upgradeOpen) {
+                TerminalLayout p(a.cardboard && !a.fboFail ? a.W*.5f : (float)a.W,a.H);
+                int idx = p.hit(cbMenuX(a,AMotionEvent_getX(ev,0)),AMotionEvent_getY(ev,0));
+                if (idx >= 0 && idx < 3) a.upgradeSel = idx;
+            }
             return 1;
         }
     }
@@ -2864,10 +2901,11 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
         if (a.inMenu && a.menuOk) { a.menu.tap(cbMenuX(a, x), y); return 1; }
         if (a.load.active()) { a.load.tap(); return 1; }
         if (a.upgradeOpen) {
-            if (x > a.W * 0.16f && x < a.W * 0.84f && y > a.H * 0.34f && y < a.H * 0.69f) {
-                int idx = std::max(0, std::min(2, (int)((y / a.H - 0.34f) / 0.105f)));
+            TerminalLayout p(a.cardboard && !a.fboFail ? a.W*.5f : (float)a.W,a.H);
+            int idx = p.hit(cbMenuX(a,x),y);
+            if (idx >= 0 && idx < 3) {
                 a.upgradeSel = idx; buyUpgrade(a, idx);
-            } else if (y > a.H * 0.72f) a.upgradeOpen = false;
+            } else if (idx == 3) a.upgradeOpen = false;
             return 1;
         }
         int b = hitBtn(a, x, y);

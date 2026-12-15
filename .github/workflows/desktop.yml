@@ -5,6 +5,8 @@ on:
     branches: [codex/beta37-studio]
     paths:
       - 'desktop/**'
+      - 'app/src/main/cpp/**'
+      - 'pc/compat/**'
       - '.github/workflows/desktop.yml'
 permissions:
   contents: read
@@ -13,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15-intel]
+        os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 18
     steps:

@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cstdlib>
 #include <queue>
 #include <algorithm>
 #include <array>
@@ -335,6 +336,19 @@ bool Game::init(const Archives& A, Mixer* mixer, Scripts* S) {
     defs.push_back({"levi_fighter", 15, 120, 1.f, 0.f, 0, 0.f, 1.2f, 2.3f, "fly_idle_1", "fly_run_1", "dive_attack", "fold_left", "fold_right", "dodge_right", false});   // 14
     defs.back().fly = true; defs.back().sfx = 4; defs.back().shot = 3; defs.back().fireCd = 5.f; defs.back().fireDist = 50; defs.back().shotDmg = 30; defs.back().burst = 6; defs.back().xp = 30;
 
+    // Scale once when loading definitions. Spawn, scanner and scripted hits see the same maximum.
+    const char* profile = std::getenv("HR_BALANCE");
+    const std::string balance = profile ? profile : "redux";
+    const bool classic = balance=="classic", story = balance=="story", challenge = balance=="challenge";
+    for (auto& d : defs) {
+        const float hpScale = classic ? 1.f : story ? .80f : challenge ? 1.10f : d.hp>=300 ? .94f : 1.f;
+        const float hitScale = classic ? 1.f : story ? .68f : challenge ? 1.15f : .94f;
+        d.hp = std::max(1.f, std::round(d.hp*hpScale));
+        d.damage *= hitScale;
+        d.shotDmg *= hitScale;
+    }
+    LOGI("NPC balance: %s (%zu)", classic?"classic":story?"story":challenge?"challenge":"redux", defs.size());
+
     gunsOk[0] = guns[0].load(A, "data/items/gun_kinetic/gun_kinetic");
     gunsOk[1] = guns[1].load(A, "data/items/gun_energetic/gun_energetic");
     guns[0].darkMetal = guns[1].darkMetal = true;
@@ -369,6 +383,8 @@ bool Game::init(const Archives& A, Mixer* mixer, Scripts* S) {
              sword.bmin[0], sword.bmax[0], sword.bmin[1], sword.bmax[1], sword.bmin[2], sword.bmax[2], sword.sk.names.size());
     }
     initKatana(A);
+    thirdSlotLoaded = swordOk;
+    swordOk = thirdSlotLoaded && slotThreeAvailable();
     hudOk = hudModel.load(A, "data/items/hud/hud");
     if (hudOk) {
         hudIdle = hudModel.clip(A, "idle");
@@ -627,9 +643,29 @@ const Sfx& Game::voice(int set, int what) const {
     }
 }
 
+void Game::playStep() {
+    if (mix && snd.step.ok()) mix->play(snd.step.pick(), 0.25f, 0, false, 0.95f + frand() * 0.1f);
+}
+
 void Game::hurtPlayer(float dmg, const float* from) {
     if (!god) { float ab = std::min(armor, dmg * 0.6f); armor -= ab; health -= dmg - ab; }
     playerHit(dmg, from);
+}
+
+void Game::setUnlockAll(bool enabled) {
+    unlockAll = enabled;
+    swordOk = thirdSlotLoaded && slotThreeAvailable();
+    if (!slotThreeAvailable() && katana) selectWeapon(curGun);
+    for (int i = 0; i < 2; ++i) {
+        if (curMode[i] < availableModes(i)) continue;
+        curMode[i] = 0;
+        if (i == curGun && !modes[i].empty()) {
+            switchClip = nullptr; switchT = 0;
+            applyMode();
+        }
+    }
+    LOGI("progress: unlock=%d modes=%d/%d slot3=%d upgrades=%d xp=%.0f",
+         (int)enabled, availableModes(0), availableModes(1), (int)slotThreeAvailable(), totalUpgrades(), xp);
 }
 
 int Game::upgradeCost(int index) const {
@@ -639,7 +675,7 @@ int Game::upgradeCost(int index) const {
 
 bool Game::purchaseUpgrade(int index) {
     int cost = upgradeCost(index);
-    if (cost < 0 || xp < cost || upgradeLevel[index] >= 4) return false;
+    if (cost < 0 || xp < cost || upgradeLevel[index] >= upgradeMax) return false;
     xp -= cost;
     if (index < 2) {
         for (auto& m : modes[index]) { m.damage *= 1.15f; m.splash *= 1.15f; }
@@ -648,6 +684,9 @@ bool Game::purchaseUpgrade(int index) {
         armor = std::min(maxArmor(), armor + 15.f);
     }
     upgradeLevel[index]++;
+    swordOk = thirdSlotLoaded && slotThreeAvailable();
+    LOGI("progress: branch=%d tier=%d paid=%d xp=%.0f modes=%d/%d slot3=%d",
+         index, upgradeLevel[index], cost, xp, availableModes(0), availableModes(1), (int)slotThreeAvailable());
     return true;
 }
 
@@ -905,9 +944,11 @@ void Game::selectWeapon(int g) {
 
 void Game::nextMode(int dir) {
     if (switchT > 0 || katana) return;
+    const int n = modeCount();
+    if (n <= 1) return;
+    const int from = curMode[curGun], to = (from + dir % n + n) % n;
+    if (from == to) return;
     stopSounds();
-    int n = (int)modes[curGun].size();
-    int from = curMode[curGun], to = (from + dir + n) % n;
     SkinnedModel& g = guns[curGun];
     switchClip = nullptr;
     if (curGun == 0 && gunsOk[0]) {
@@ -1734,7 +1775,7 @@ void Game::hitPhys(Level& lvl, int i, float dmg, const float* dir, float impulse
         // Explodable: при уроне >= DamageRatioToCountdown % — загорается и взрывается через DamageCountdown
         if (o.hp <= 0) o.burn = o.burn >= 0 ? std::min(o.burn, 0.05f) : 0.05f;
         else if ((o.hpMax - o.hp) / o.hpMax * 100.f >= o.cdRatio && o.burn < 0) o.burn = std::max(0.05f, o.cd);
-        if (!was && o.burn >= 0 && o.ent >= 0) worldEv.push_back({o.ent, "OnStartBurning"});
+        if (!was && o.burn >= 0 && o.ent >= 0 && o.flameFx()) worldEv.push_back({o.ent, "OnStartBurning"});
     }
 }
 
@@ -1768,32 +1809,38 @@ void Game::explodePhys(Level& lvl, int i) {
     lvl.setHidden(o.inst, true); lvl.lightsOff(o.inst);
     if (o.box >= 0) lvl.col.enableBox(o.box, false);
     dropChildBlockers(lvl, o.ent);
+    if (rainOn) rainMap.clear();
     o.elecT = -1;
     bool blast = o.bE > 0 || o.bP > 0;
     // звук: SoundExplode / SoundBreak шаблона
     const Sfx* sx = o.snd == 1 ? &sDebris : o.snd == 2 ? &sElExpl : o.snd == 3 ? &sFanExpl : o.snd == 4 || o.snd == 5 ? &sCrash : &snd.explRocket;
-    if (!sx->ok()) sx = blast ? &snd.explRocket : &sCrash;
+    if (!sx->ok() || (!blast && !o.snd)) sx = blast ? &snd.explRocket : &sCrash;
     if (sx->ok()) at(*sx, p, 1.f, blast ? 70 : 45);
     if (blast) {   // Force шаблона: Damage/Range врагам (AcceptByTag enemy) и игроку отдельно
         bool el = o.snd == 2 || o.snd == 3 || o.elec;
         explode(lvl, p, o.bE / DMG, std::max(o.bRE, 1.f), el ? 0.5f : 1.8f, el ? 0.9f : 0.9f, el ? 1.6f : 0.35f, o.bP, o.bF, o.bRP > 0 ? o.bRP : -1.f);
     } else {
         // просто разрушается (колонны low4_pillar — fx_pillar_smoke, лавки, вывески): пыль и обломки, без урона
-        float s = std::max(0.6f, std::min(2.5f, o.hz));
-        for (int i = 0; i < 14; i++) {
+        float s = std::max(0.35f, std::min(2.5f, (o.hz + o.r) * 0.5f));
+        const bool small = s < 1.f;
+        const bool crate = wld && o.ent >= 0 && o.ent < (int)wld->ents.size() &&
+                           wld->ents[o.ent].chain.find("crate") != std::string::npos;
+        for (int i = 0; i < (small ? 6 : 14); i++) {
             Particle q; for (int k = 0; k < 3; k++) q.pos[k] = p[k] + frnd(-o.r, o.r) * (k < 2) + (k == 2 ? frnd(-o.hz, o.hz) : 0);
             q.vel[0] = frnd(-1.2f, 1.2f); q.vel[1] = frnd(-1.2f, 1.2f); q.vel[2] = frnd(0.f, 1.5f);
-            q.size = 0.9f * s * frnd(0.8f, 1.2f); q.grow = 1.6f * s; q.rot = frnd(0, 6.28f); q.rotV = frnd(-1, 1);
-            q.life = q.maxLife = frnd(2.f, 3.5f);
+            q.size = (small ? 0.42f : 0.9f) * s * frnd(0.8f, 1.2f); q.grow = 1.6f * s; q.rot = frnd(0, 6.28f); q.rotV = frnd(-1, 1);
+            q.life = q.maxLife = small ? frnd(0.5f, 1.2f) : frnd(2.f, 3.5f);
             q.col[0] = 0.45f; q.col[1] = 0.43f; q.col[2] = 0.4f; q.alpha = 0.55f; q.grav = -0.2f; q.drag = 1.5f;
             q.tex = 4; q.frame = 0; q.add = 0; addPart(q);
         }
         for (int i = 0; i < 16; i++) {
             Particle q; memcpy(q.pos, p, 12); q.pos[2] += frnd(-o.hz, o.hz);
-            q.vel[0] = frnd(-5, 5); q.vel[1] = frnd(-5, 5); q.vel[2] = frnd(1, 6);
-            q.size = 0.1f * s; q.grow = 0; q.rot = frnd(0, 6.28f); q.rotV = frnd(-4, 4); q.life = q.maxLife = 1.6f;
-            q.col[0] = 0.32f; q.col[1] = 0.3f; q.col[2] = 0.28f; q.alpha = 1; q.grav = 16; q.drag = 0.3f;
-            q.tex = 7; q.frame = (uint8_t)(rand() % 36); q.add = 0; addPart(q);
+            float a = frnd(0.f, 6.2832f), speed = frnd(1.f, small ? 3.6f : 5.f);
+            q.vel[0] = cosf(a) * speed; q.vel[1] = sinf(a) * speed; q.vel[2] = frnd(0.5f, small ? 3.8f : 6.f);
+            for (int j = 0; j < 3; ++j) q.vel[j] += o.vel[j] * 0.55f;
+            q.size = frnd(0.045f, 0.15f) * s; q.grow = 0; q.rot = frnd(0, 6.28f); q.rotV = frnd(-9, 9); q.life = q.maxLife = frnd(1.2f, 2.2f);
+            q.col[0] = 0.37f; q.col[1] = 0.35f; q.col[2] = 0.32f; q.alpha = 1; q.grav = 9.81f; q.drag = 0.3f;
+            q.tex = crate && ptex[5] ? 5 : 7; q.frame = (uint8_t)(rand() % (q.tex == 5 ? 25 : 36)); q.add = 0; addPart(q);
         }
         if (o.bF > 0) explode(lvl, p, 0, std::max(o.bRE, 1.5f), 1, 1, 1, 0, o.bF, -1, false);   // force: только толкает предметы
         shake = std::max(shake, 0.6f);
@@ -1881,7 +1928,7 @@ void Game::updatePhysics(Level& lvl, Player& pl, float dt) {
         if (o.dead && !(o.vehicle && (o.hop >= 0 || o.fireT > 0 || o.moved))) continue;
         if (o.burn >= 0 && !o.dead) {
             o.burn -= dt;
-            if (frand() < dt * 25) { float q[3] = {o.pos[0] + (frand() - 0.5f) * o.r, o.pos[1] + (frand() - 0.5f) * o.r, o.pos[2] + o.hz}; emitFire(q, 0.25f); }
+            if (o.flameFx() && frand() < dt * 25) { float q[3] = {o.pos[0] + (frand() - 0.5f) * o.r, o.pos[1] + (frand() - 0.5f) * o.r, o.pos[2] + o.hz}; emitFire(q, 0.25f); }
             if (o.burn <= 0) { explodePhys(lvl, (int)i); continue; }
         }
         if (o.pinned) {   // закреплённый: не падает и не толкается; машины — сигнализация, качание, подскок при взрыве
@@ -2013,10 +2060,12 @@ void Game::initProjMeshes(const Archives& A, Level& lvl) {
 }
 
 float Game::rainGround(const Level& lvl, float x, float y) {
-    int64_t k = ((int64_t)(int)floorf(x) << 32) ^ (int64_t)(uint32_t)(int)floorf(y);
+    const float scale = rainFine ? 2.f : 1.f;
+    const int ix = (int)floorf(x * scale), iy = (int)floorf(y * scale);
+    const uint64_t k = ((uint64_t)(uint32_t)ix << 32) | (uint32_t)iy;
     auto it = rainMap.find(k);
     if (it != rainMap.end()) return it->second;
-    float o[3] = {floorf(x) + 0.5f, floorf(y) + 0.5f, rainTop}, d[3] = {0, 0, -1}, t = 200.f;
+    float o[3] = {(ix + 0.5f) / scale, (iy + 0.5f) / scale, rainTop}, d[3] = {0, 0, -1}, t = 200.f;
     float gz = lvl.col.raycast(o, d, 200.f, t) ? rainTop - t : -1e9f;
     if (rainMap.size() > 60000) rainMap.clear();
     rainMap[k] = gz;
@@ -2026,7 +2075,10 @@ float Game::rainGround(const Level& lvl, float x, float y) {
 void Game::updateRain(const Level& lvl, const float* eye, float dt) {
     if (!rainOn) return;
     if (!rainTex && arch) { rainTex = loadTex(*arch, "rain_1x16"); splashTex = loadTex(*arch, "rain_splash"); }
-    size_t want = (size_t)(320 * rainK);
+    if (rainFine != fxHigh) { rainFine = fxHigh; rainMap.clear(); }
+    const size_t want = (size_t)((fxHigh ? 320 : 165) * std::min(3.f, std::max(0.f, rainK)));
+    if (drops.size() > want) drops.resize(want);
+    const float wind = 0.84f + 0.32f * sinf(1.7f * fxClock) + 0.18f * sinf(3.1f * fxClock);
     auto spawn = [&](Drop& q, bool anyZ) {
         for (int tries = 0; tries < 4; tries++) {
             float an = frand() * 6.2832f, r = 1.f + sqrtf(frand()) * 13.f;
@@ -2034,6 +2086,10 @@ void Game::updateRain(const Level& lvl, const float* eye, float dt) {
             if (gz > eye[2] + 1.f && tries < 3) continue;   // над клеткой крыша выше игрока: там капли не видно
             float top = std::min(rainTop, eye[2] + 9.f);
             q.p[0] = x; q.p[1] = y; q.gz = gz; q.v = 22.f + frand() * 8.f;
+            q.vx = wind + frnd(-0.15f, 0.15f); q.vy = 0.42f * wind + frnd(-0.12f, 0.12f);
+            if (gz >= top || gz > eye[2] + 1.f) {
+                q.v = 0.f; q.p[2] = frnd(0.18f, 0.52f); return; // под крышей повторяем попытку позже
+            }
             q.p[2] = anyZ ? std::max(gz, eye[2] - 6.f) + frand() * std::max(0.5f, top - std::max(gz, eye[2] - 6.f)) : top - frand() * 1.5f;
             if (q.p[2] < gz) q.p[2] = gz + 0.1f;
             return;
@@ -2041,10 +2097,17 @@ void Game::updateRain(const Level& lvl, const float* eye, float dt) {
     };
     if (drops.size() < want) { size_t n = drops.size(); drops.resize(want); for (size_t i = n; i < want; i++) spawn(drops[i], true); }
     for (auto& q : drops) {
-        q.p[2] -= q.v * dt; q.p[0] += 0.8f * dt; q.p[1] += 0.4f * dt;   // RainYaw/RainPitch: лёгкий наклон
+        if (q.v == 0.f) { if ((q.p[2] -= dt) <= 0) spawn(q, true); continue; }
+        float oldZ = q.p[2];
+        q.p[2] -= q.v * dt; q.p[0] += q.vx * dt; q.p[1] += q.vy * dt;
+        q.gz = rainGround(lvl, q.p[0], q.p[1]);
         float dx = q.p[0] - eye[0], dy = q.p[1] - eye[1];
         if (q.p[2] <= q.gz) {
-            if (q.gz > -1e8f && dx * dx + dy * dy < 64.f && frand() < 0.5f) { Splash s; s.p[0] = q.p[0]; s.p[1] = q.p[1]; s.p[2] = q.gz + 0.02f; s.life = 0.18f; splashes.push_back(s); }
+            if (oldZ >= q.gz && q.gz > -1e8f && dx * dx + dy * dy < 64.f && splashes.size() < 100 && frand() < 0.5f) {
+                float origin[3] = {q.p[0], q.p[1], q.gz + 0.4f}, down[3] = {0, 0, -1}, hit;
+                if (lvl.col.raycast(origin, down, 0.8f, hit) && lvl.col.hitN[2] > 0.85f)
+                    splashes.push_back({{q.p[0], q.p[1], origin[2] - hit + 0.014f}, 0.18f});
+            }
             spawn(q, false);
         } else if (dx * dx + dy * dy > 15.f * 15.f || q.p[2] < eye[2] - 12.f) spawn(q, false);
     }
@@ -2075,7 +2138,8 @@ void Game::drawRain(const float* cam) {
         v.clear();
         for (size_t i = b; i < drops.size(); i += 4) {
             const Drop& q = drops[i];
-            float dir[3] = {0.05f, 0.025f, -1.f};   // вдоль падения
+            if (q.v == 0.f) continue;
+            float dir[3] = {q.vx / q.v, q.vy / q.v, -1.f};
             float to[3] = {q.p[0] - cam[0], q.p[1] - cam[1], q.p[2] - cam[2]};
             float d2 = to[0] * to[0] + to[1] * to[1] + to[2] * to[2];
             if (d2 < 0.3f) continue;
@@ -2083,8 +2147,9 @@ void Game::drawRain(const float* cam) {
             float sl = sqrtf(sd[0] * sd[0] + sd[1] * sd[1] + sd[2] * sd[2]);
             if (sl < 1e-4f) continue;
             float w = 0.038f + sqrtf(d2) * 0.002f;   // вдали чуть шире, чтобы полоса не тоньше пикселя
-            float ax[3] = {sd[0] / sl * w, sd[1] / sl * w, sd[2] / sl * w}, ay[3] = {dir[0] * 0.5f, dir[1] * 0.5f, dir[2] * 0.5f};
-            quad(q.p, ax, ay);
+            float trail = q.v * 0.014f, ax[3], ay[3], mid[3];
+            for (int j = 0; j < 3; ++j) { ax[j] = sd[j] * w / sl; ay[j] = dir[j] * trail; mid[j] = q.p[j] - ay[j]; }
+            quad(mid, ax, ay);
         }
         if (v.empty()) continue;
         int col = (b * 5 + 2) % 16;
@@ -2208,7 +2273,14 @@ void Game::drawWorldFx(const float* VP, const float* cam, const float* R, const 
                     }
                 }
             }
-            if (q.tex == 24) for (float& axis : ay) axis *= 1.35f;
+            if (q.tex == 24) {
+                float sway = sinf(fxClock * 8.f + q.pos[2] * 2.5f + q.frame * 1.6f);
+                for (int j = 0; j < 3; ++j) {
+                    ay[j] = ay[j] * (1.15f + 0.6f * x) + R[j] * h * (0.08f + x * 0.14f) * sway;
+                    ax[j] *= 1.f - 0.5f * x;
+                }
+                a *= 0.93f + 0.07f * sway;
+            }
             const float cooling = (q.tex == 1 || q.tex == 24) ? x : 0.f;
             fxQuad(q.pos, ax, ay, ptex[q.tex], q.col[0], q.col[1] * (1.f - 0.53f * cooling),
                    q.col[2] * (1.f - 0.75f * cooling), a, 0, uv);
@@ -2445,6 +2517,17 @@ void Game::emitFire(const float* pos, float size) {
     flame.add = 1;
     addPart(flame);
 
+    if (fxHigh && rand() % 3 == 0) {
+        Particle ember = flame;
+        ember.tex = 0; ember.frame = 0;
+        ember.size = frnd(0.009f, 0.024f); ember.grow = -ember.size * 0.7f;
+        ember.vel[0] *= 3; ember.vel[1] *= 3; ember.vel[2] *= 2.1f;
+        ember.grav = 1.4f; ember.drag = 0.65f;
+        ember.life = ember.maxLife = frnd(0.42f, 1.08f);
+        ember.col[0] = 2.3f; ember.col[1] = 0.82f; ember.col[2] = 0.16f;
+        addPart(ember);
+    }
+
     if (rand() % 4 != 0) return;
     Particle smoke = flame;
     smoke.pos[2] += size * 0.55f;
@@ -2596,10 +2679,40 @@ bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, c
     fxClock += dt;
     for (auto& q : parts) {
         q.life -= dt;
-        q.vel[2] -= q.grav * dt;
-        float dr = std::max(0.f, 1.f - q.drag * dt);
-        for (int k = 0; k < 3; k++) { q.vel[k] *= dr; q.pos[k] += q.vel[k] * dt; }
+        if (q.life <= 0 || q.bounces == 3) continue;
+        // Интегрирование в середине шага, линейное сопротивление с затуханием.
+        float dr = 1.f / (1.f + 0.5f * q.drag * dt), move[3];
+        for (int k = 0; k < 3; k++) {
+            float v = (q.vel[k] - (k == 2 ? q.grav * dt * 0.5f : 0.f)) * dr;
+            move[k] = v * dt;
+            q.vel[k] = 2.f * v - q.vel[k];
+        }
         q.rot += q.rotV * dt;
+        const bool spark = q.tex == 0;
+        if (q.tex == 7 || q.tex == 5 || (spark && fxHigh)) {
+            // Проверяем весь путь за кадр, чтобы быстрый осколок не прошёл сквозь стену.
+            float l = sqrtf(move[0]*move[0] + move[1]*move[1] + move[2]*move[2]);
+            if (l > 1e-5f) {
+                float dir[3] = {move[0]/l, move[1]/l, move[2]/l}, t;
+                if (col.rayStatic(q.pos, dir, l, t)) {
+                    const float* n = col.hitN;
+                    float vn = std::min(0.f, q.vel[0]*n[0] + q.vel[1]*n[1] + q.vel[2]*n[2]);
+                    for (int k = 0; k < 3; ++k) {
+                        q.pos[k] += dir[k] * t + n[k] * std::min(0.035f, q.size * 0.35f);
+                        q.vel[k] = (q.vel[k] - vn*n[k]) * 0.66f - vn*n[k] * (spark ? 0.48f : 0.34f);
+                    }
+                    q.rotV *= -0.5f;
+                    ++q.bounces;
+                    if (spark) q.life = std::min(q.life, 0.1f);
+                    if (q.bounces >= 3 || (vn > -0.75f && n[2] > 0.65f)) {
+                        if (n[2] < 0.65f || spark) q.life = 0;
+                        q.bounces = 3;
+                    }
+                    continue;
+                }
+            }
+        }
+        for (int k = 0; k < 3; ++k) q.pos[k] += move[k];
     }
     parts.erase(std::remove_if(parts.begin(), parts.end(), [](const Particle& q) { return q.life <= 0; }), parts.end());
     for (auto& t : tracers) t.life -= dt;
@@ -3117,11 +3230,11 @@ bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, c
     }
     // ---- шаги и приземление ----
     float hs = sqrtf(pl.vel[0] * pl.vel[0] + pl.vel[1] * pl.vel[1]);
-    if (pl.onGround && hs > 1.0f) {
+    if (vr && pl.onGround && hs > 1.0f) {
         stepT -= dt * std::min(2.f, hs / 4.5f);
         if (stepT <= 0) { stepT = 0.42f; if (mix && snd.step.ok()) mix->play(snd.step.pick(), 0.25f, 0, false, 0.95f + frand() * 0.1f); }
     }
-    if (pl.onGround && !wasGround && mix && snd.land.ok()) mix->play(snd.land.pick(), 0.4f);
+    if (vr && pl.onGround && !wasGround && mix && snd.land.ok()) mix->play(snd.land.pick(), 0.4f);
     wasGround = pl.onGround;
 
     if (hurt >= 0.999f && painT <= 0 && health > 0 && mix && snd.pain.ok()) { mix->play(snd.pain.pick(), 0.7f); painT = 0.5f; }
@@ -3857,11 +3970,22 @@ void Game::drawBeams(const float* cam, const float* R, const float* U) {
             int segs = std::min(fxHigh ? 28 : 14, std::max(3, (int)(L / 0.52f)));
             float al = std::min(1.f, A.life / A.maxLife * 2.f);
             float prev[3]; memcpy(prev, A.a, 12);
-            unsigned h = (unsigned)A.seed * 2654435761u + (unsigned)(tt * 20.f) * 19349663u;
+            // У каждой дуги своя фаза. Между импульсами изгиб меняется непрерывно.
+            float phase = (A.maxLife - A.life) * 24.f + float(A.seed & 255) / 256.f;
+            unsigned h = (unsigned)A.seed * 2654435761u + (unsigned)phase * 19349663u;
+            unsigned next = h + 19349663u;
+            float mix = phase - floorf(phase);
+            mix = mix * mix * (3.f - 2.f * mix);
+            al *= 0.86f + 0.14f * cosf(phase * 5.f);
             for (int q = 1; q <= segs; q++) {
                 float f = (float)q / segs, cur[3];
                 for (int k = 0; k < 3; k++) cur[k] = A.a[k] + d[k] * f;
-                if (q < segs) for (int k = 0; k < 3; k++) { h = h * 1103515245u + 12345u; cur[k] += (((h >> 8) & 1023) / 511.5f - 1.f) * std::min(0.6f, L * 0.08f); }
+                if (q < segs) for (int k = 0; k < 3; k++) {
+                    h = h * 1103515245u + 12345u;
+                    next = next * 1103515245u + 12345u;
+                    float offset = ((h >> 8) & 1023) * (1.f - mix) + ((next >> 8) & 1023) * mix;
+                    cur[k] += (offset / 511.5f - 1.f) * std::min(0.43f, L * 0.09f) * (0.35f + 2.6f*f*(1.f-f));
+                }
                 float sd[3] = {cur[0] - prev[0], cur[1] - prev[1], cur[2] - prev[2]}, c[3], v[3];
                 for (int k = 0; k < 3; k++) { c[k] = (cur[k] + prev[k]) * 0.5f; v[k] = c[k] - cam[k]; }
                 float w[3] = {sd[1] * v[2] - sd[2] * v[1], sd[2] * v[0] - sd[0] * v[2], sd[0] * v[1] - sd[1] * v[0]};
@@ -4158,7 +4282,7 @@ const Game::KClip* Game::kClipNow(bool& loop) const {
 }
 
 void Game::selectKatana() {
-    if (vr || !kReady || katana) return;
+    if (vr || !slotThreeAvailable() || !kReady || katana) return;
     stopSounds();
     katana = true; kSet(kMount.c ? 1 : 0); kIdleT = 0; kCharge = 0; kFirePrev = true;
     kCur = nullptr; kLast.clear(); kBlend = 1;
@@ -4169,7 +4293,7 @@ void Game::selectKatana() {
 void Game::cycleWeapon() {
     if (katana) selectWeapon(0);
     else if (curGun == 0 && gunsOk[1]) selectWeapon(1);
-    else if (kReady && !vr) selectKatana();
+    else if (slotThreeAvailable() && kReady && !vr) selectKatana();
     else selectWeapon(1 - curGun);
 }
 

@@ -10,6 +10,8 @@
 #include <vector>
 #include "archive.h"
 
+class Menu;
+
 struct HudState {
     float health = 100, healthMax = 100, shield = 0, shieldMax = 75, hurt = 0, hitMark = 0;
     float energy = 1;        // доля боезапаса текущего оружия 0..1
@@ -33,6 +35,9 @@ public:
     bool init(const Archives& A);
     // прицел и метка попадания — поверх экрана
     void drawScreen(int W, int H, const HudState& s, float time);
+    void drawStory(int W, int H, Menu& menu, const std::string& title, const std::string& body,
+                   const std::string& speaker, float age, float remaining, bool subtitle);
+    void drawUse(int W, int H, Menu& menu, float cx, float cy, float time);
     // панели на устройстве: матрицы переводят координаты разметки (x вправо, y вверх, 0..1) в clip-пространство
     void drawPanels(const float* barsMVP, const float* statsMVP, const HudState& s, float time);
     // светящиеся точки в мире (снаряды, взрывы, лучи): спрайт-шар лицом к камере, сложение цветов
@@ -48,6 +53,17 @@ public:
 private:
     struct Spr { float x, y, w, h; int at = 0; };
     GLuint xtex = 0; float xScale = 1, xW = 1024, xH = 1024; int curAt = 0; int xLang = -1;
+    GLuint frameTex = 0;
+    float frameW = 512, frameH = 1024, frameScale = 1;
+    int frameLang = -1;
+    bool loadAux(const Archives& A, const std::string& base, int slot);
+    struct StoryLayout {
+        int w = 0, h = 0, lang = -1;
+        std::string titleKey, bodyKey, speaker, title, face;
+        std::vector<std::string> lines;
+        bool subtitle = false;
+        float textWidth = 0, lineH = 0, previousAge = -1;
+    } story;
     void bindAt(int at);
     // спрайт, растянутый на w x h; uv — окно внутри спрайта (доли), поворот — доли оборота
     void spriteRect(const char* name, float cx, float cy, float w, float h, float r, float g, float b, float a, float rot = 0,

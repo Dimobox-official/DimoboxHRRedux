@@ -1,4 +1,4 @@
-// HR Redux Mobile — уровень. Автор: dimobox
+﻿// HR Redux Mobile — уровень. Автор: dimobox
 // .rhm:     'RHM ' u32 ver u32 hash u32 0 | вершины по 32 байта | u16 индексы
 //           вершина: f32 pos[3], u32 tangent, u8 color[4], u32 normal(10:10:10), f16 uv[2], u32 pad
 // .metabin: u32 indexCount, vertexCount, subCount @0x1C; sub: u32 len, name, f32 bbox[6], u32 vStart, iStart, triCount, vRemain, i32 parent
@@ -408,11 +408,14 @@ static GLuint makeSurfaceTexture(int kind) {
     return texture;
 }
 
-int Level::material(const Archives& A, const std::string& dir, const std::string& name, const std::string& hint) {
+bool decodeTga(const std::vector<uint8_t>&, std::vector<uint8_t>&, int&, int&);
+
+int Level::material(const Archives& A, const std::string& dir, const std::string& name,
+                    const std::string& hint, const std::string& emissiveHint) {
     std::string lname = lower(name);
     std::string mp = dir + "materials/" + lname + ".mat";
     if (!A.has(mp)) mp = A.findByBase(lname, ".mat");
-    std::string key = (mp.empty() ? "?" + lname : mp + "|" + lname) + "|" + lower(hint);
+    std::string key = (mp.empty() ? "?" + lname : mp + "|" + lname) + "|" + lower(hint) + "|" + lower(emissiveHint);
     auto it = matIdx.find(key);
     if (it != matIdx.end()) return it->second;
 
@@ -431,6 +434,15 @@ int Level::material(const Archives& A, const std::string& dir, const std::string
     if (cp.find("USE_LAYER") != std::string::npos)
         cand.push_back(lname.find("road") != std::string::npos ? "asfalt_d" : lname.find("pav") != std::string::npos ? "pavement_d" : "has_ground_01_d");
     for (auto& c : cand) if (!A.findTexture(c).empty()) { mt.diffuse = c; break; }
+    // Keep an explicit TGA reference when the archive has no corresponding DDS.
+    if (mt.diffuse.empty() && !hint.empty() && !A.findByBase(hint, ".tga").empty()) mt.diffuse = hint;
+    // Some meshes only bind a lamp map in metabin. Don't invent a diffuse texture for them.
+    if (mt.diffuse.empty() && hint.empty() && !props.count("Diffuse") && !props.count("Emissive") &&
+        !emissiveHint.empty() && !A.findTexture(emissiveHint).empty()) {
+        props["Emissive"] = emissiveHint;
+        mt.diffuse = "#000000ff";
+        LOGI("material emission: %s (%s)", name.c_str(), emissiveHint.c_str());
+    }
     // вода: Name = "water"; или пустой .mat с «водным» именем (szlam в dlc1_factory_inside) — без текстуры была белой
     bool water = sh == "water" || (mt.diffuse.empty() && sh.empty() && (lname.find("szlam") != std::string::npos || lname.find("water") != std::string::npos));
     if (mt.diffuse.empty() && water) {
@@ -539,7 +551,7 @@ int Level::material(const Archives& A, const std::string& dir, const std::string
     if (!mt.skip && lname.find("rain") != std::string::npos && getenv("HR_AUDIT"))
         LOGI("audit: visible '%s' tex '%s' mopp %d (%s)", name.c_str(), mt.diffuse.c_str(), !mt.moppOff, dir.c_str());
     mt.surfaceFallback = fallbackSurface(lname + " " + dir, mt.blend, mt.decal);
-    if (!mt.skip && mt.diffuse[0] != '#' && A.findTexture(mt.diffuse).empty())
+    if (!mt.skip && mt.diffuse[0] != '#' && A.findTexture(mt.diffuse).empty() && A.findByBase(mt.diffuse, ".tga").empty())
         LOGI("material fallback: %s (%s) @ %s", name.c_str(), mt.diffuse.c_str(), dir.c_str());
     mt.tex = white;
     int id = (int)mats.size();
@@ -564,7 +576,7 @@ int Level::loadModel(const Archives& A, const std::string& rhmPath) {
     Model md; md.verts = vc; md.path = rhmPath;
     std::string dir = rhmPath.substr(0, rhmPath.find_last_of('/') + 1);
     // после подсеток в .metabin лежат текстуры материалов: имя, "Diffuse", файл, ...
-    std::vector<std::string> subNames; std::map<std::string, std::string> hints;
+    std::vector<std::string> subNames; std::map<std::string, std::string> hints, emissionHints;
     std::set<uint32_t> shardSub;   // осколки разрушаемого объекта (узлы s_*)
     {
         size_t q = 0x28;
@@ -581,18 +593,20 @@ int Level::loadModel(const Archives& A, const std::string& rhmPath) {
             if (ok) { tok.emplace_back((const char*)&m[q + 4], l); q += 4 + l; } else q++;
         }
         // блок материала: пары ключ/значение ("Diffuse", файл, ...), в конце "Material", имя
-        std::string diff, nrm, spc;
+        std::string diff, nrm, spc, emission;
         size_t afterMat = 0;
         for (size_t i = 0; i + 1 < tok.size(); i++) {
             if (tok[i] == "Diffuse") diff = tok[i + 1];
             else if (tok[i] == "Normal") nrm = tok[i + 1];
             else if (tok[i] == "Specular") spc = tok[i + 1];
+            else if (tok[i] == "Emissive") emission = tok[i + 1];
             else if (tok[i] == "Material") {
                 const std::string& mn = tok[i + 1];
                 if (!diff.empty() && !hints.count(mn)) hints[mn] = diff;
+                if (!emission.empty() && diff.empty()) emissionHints.emplace(mn, emission);
                 if (!nrm.empty() && !nHints.count(lower(mn))) nHints[lower(mn)] = nrm;
                 if (!spc.empty() && !sHints.count(lower(mn))) sHints[lower(mn)] = spc;
-                diff.clear(); nrm.clear(); spc.clear(); i++;
+                diff.clear(); nrm.clear(); spc.clear(); emission.clear(); i++;
                 afterMat = i + 1;
             }
         }
@@ -617,7 +631,8 @@ int Level::loadModel(const Archives& A, const std::string& rhmPath) {
         memcpy(&s.vStart, &m[o], 4); memcpy(&s.iStart, &m[o + 4], 4); memcpy(&s.triCount, &m[o + 8], 4); o += 20;
         if (s.iStart + 3ull * s.triCount > ic) continue;
         if (shardSub.count(i)) continue;
-        s.mat = material(A, dir, name, hints.count(name) ? hints[name] : std::string());
+        s.mat = material(A, dir, name, hints.count(name) ? hints[name] : std::string(),
+                         emissionHints.count(name) ? emissionHints[name] : std::string());
         subMat[i] = s.mat;
         for (int k = 0; k < 3; k++) { md.bmin[k] = std::min(md.bmin[k], s.bmin[k]); md.bmax[k] = std::max(md.bmax[k], s.bmax[k]); }
         md.tris += s.triCount;
@@ -1039,7 +1054,9 @@ float Level::loadStep(const Archives& A, int budgetMs) {
     while (texDone < (int)texQueue.size()) {
         Material& mt = mats[texQueue[texDone++]];
         const std::string name = lower(mt.diffuse);
-        const std::string p = name[0] == '#' ? std::string() : A.findTexture(name);
+        std::string p = name[0] == '#' ? std::string() : A.findTexture(name);
+        const bool tga = name[0] != '#' && p.empty();
+        if (tga) p = A.findByBase(name, ".tga");
         const std::string key = "diffuse:" + (p.empty() ? name : p);
         auto c = texCache.find(key);
         if (c != texCache.end()) { mt.tex = c->second; }
@@ -1053,7 +1070,12 @@ float Level::loadStep(const Archives& A, int budgetMs) {
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            } else if (!p.empty() && A.read(p, d) && decodeDDS(d, img, 1024)) {
+            } else if (!p.empty() && A.read(p, d) &&
+                       (tga ? decodeTga(d, img.rgba, img.w, img.h) : decodeDDS(d, img, 1024))) {
+                if (tga) {
+                    img.hasAlpha = d[16] == 32;
+                    LOGI("diffuse TGA: %s %dx%d", p.c_str(), img.w, img.h);
+                }
                 ++diffuseCount;
                 if (texUpscale && !mt.blend && !mt.decal && !mt.unlit && mt.alphaRef<=0.f &&
                     p.find("/hud/")==std::string::npos && p.find("/gui/")==std::string::npos &&

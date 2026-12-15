@@ -120,7 +120,10 @@ struct Projectile { float pos[3], vel[3]; int mode; float ttl; bool stuck = fals
 struct Tracer { float a[3], b[3], life, maxLife; };
 struct DynLight { float pos[3], col[3], r, life, maxLife; };
 // частица (как системы частиц fx оригинала): текстура, кадр из сетки, аддитивная или с прозрачностью
-struct Particle { float pos[3], vel[3], size, grow, rot, rotV, life, maxLife, col[3], alpha, grav, drag; uint8_t tex, frame, add; };
+struct Particle {
+    float pos[3], vel[3], size, grow, rot, rotV, life, maxLife, col[3], alpha, grav, drag;
+    uint8_t tex, frame, add, bounces = 0;
+};
 // след на поверхности: дырка от пули (decals/preload/bh_concrete_*), копоть от взрыва (decals/scorch)
 struct Decal { float pos[3], ax[3], ay[3]; uint8_t tex; float col; };
 // вспышка/след для отрисовки: позиция, размер, цвет, время жизни
@@ -187,14 +190,23 @@ public:
     void playLand(float k) {   // k 0..1 — сила удара
         const Sfx& s = k > 0.6f && snd.landHard.ok() ? snd.landHard : snd.land;
         if (mix && s.ok()) mix->play(s.pick(), 0.5f + 0.4f * k);
-        shake = std::max(shake, 0.3f + 0.7f * k);
+        shake = std::max(shake, 0.07f + 0.64f * k * k);
     }
+    void playStep();
     int modeIndex() const { return curMode[curGun]; }
     bool flashlightOn = false;
     void toggleFlashlight() { flashlightOn = !flashlightOn; }
     float flashlightPos[3] = {0, 0, 0};
     bool purchaseUpgrade(int index);
     int upgradeCost(int index) const;
+    static constexpr int upgradeMax = 4;
+    int totalUpgrades() const { return upgradeLevel[0] + upgradeLevel[1] + upgradeLevel[2]; }
+    bool slotThreeAvailable() const { return unlockAll || totalUpgrades() > 0; }
+    int availableModes(int branch) const {
+        const int count = (int)modes[branch].size();
+        return unlockAll ? count : std::min(count, 1 + upgradeLevel[branch]);
+    }
+    void setUnlockAll(bool enabled);
     int upgradeLevel[3] = {0, 0, 0}; // CLN, NRG и броня
     float healthBonus = 0, armorBonus = 0;
     float maxHealth() const { return healthMax + healthBonus; }
@@ -245,7 +257,7 @@ public:
     float vrRetSize = 0.04f;
     int shotCount = 0;                     // выстрелы (для вибрации и отдачи)
     bool gunAway = false;                  // оружие убрано в кобуру (не стрелять, не рисовать)
-    int modeCount() const { return (int)modes[curGun].size(); }
+    int modeCount() const { return availableModes(curGun); }
     void setMode(int i);
     const char* modeKind() const;          // "shotgun", "rifle", ... — для формы прицела
     void vrDraw(const float* fog);         // руки, катана, прицел (после drawWeapon, тот же vrVPrel)
@@ -270,6 +282,7 @@ private:
     SoundLib lib;
     std::vector<WeaponMode> modes[2];
     int curGun = 0, curMode[2] = {0, 0};
+    bool unlockAll = false, thirdSlotLoaded = false;
     float switchT = 0, lastShot = 10;
     float heat = 0;   // нагрев ствола огнестрела (CW): свечение _e только при долгой стрельбе, остывает в паузах
     float lastEye[3] = {0, 0, -1e9f};                 // идёт переключение — стрелять нельзя
@@ -311,6 +324,8 @@ private:
         float alarm = 0, alarmT = 0, wob = 0, wobPh = 0, hop = -1, hopDir = 1, fireT = 0, M0[16];
         float bE = 0, bRE = 0, bP = 0, bRP = 0, bF = 0;
         bool elec = false; float elecR = 15, elecDps = 6, elecDelay = 5, elecT = -1, elecTick = 0; int elecRays = 5, snd = 0;
+        // У обычных разрушаемых объектов burn служит только таймером удаления.
+        bool flameFx() const { return vehicle || ((bE > 0 || bP > 0) && !elec && snd != 2 && snd != 3); }
     };
     // молния электрического предмета: от предмета к роботу (или в стену — слабая, Beam_lightning_gun_weak)
     struct Arc { float a[3], b[3], life, maxLife; bool env; int seed; };
@@ -319,15 +334,16 @@ private:
     std::vector<Rail> rails;
 public:
     // дождь (areamodifiervolume: RainEnabled, RainBoxMaxZ, fx_rain_cylinder / _light): капли вокруг игрока,
-    // под крышами нет — карта дождя по клеткам 1 м (луч сверху вниз от RainBoxMaxZ, как RainMapUsed)
-    void setRain(bool on, float top, float density) { rainOn = on; rainTop = top; rainK = density; drops.clear(); rainMap.clear(); }
+    // Под крышами сухо. Клетки 0,5 м при высоком качестве и 1 м на слабых устройствах.
+    void setRain(bool on, float top, float density) { rainOn = on; rainTop = top; rainK = density; drops.clear(); splashes.clear(); rainMap.clear(); }
 private:
     bool rainOn = false; float rainTop = 30, rainK = 1;
-    struct Drop { float p[3], gz, v; };
+    struct Drop { float p[3], gz, v, vx, vy; };
     struct Splash { float p[3], life; };
     std::vector<Drop> drops;
     std::vector<Splash> splashes;
-    std::unordered_map<int64_t, float> rainMap;   // клетка -> высота, где капля встречает поверхность
+    std::unordered_map<uint64_t, float> rainMap;   // клетка -> высота, где капля встречает поверхность
+    bool rainFine = false;
     GLuint rainTex = 0, splashTex = 0;
     float rainGround(const Level& lvl, float x, float y);
     void updateRain(const Level& lvl, const float* eye, float dt);

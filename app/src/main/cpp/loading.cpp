@@ -12,24 +12,32 @@
 GLuint compileProgram(const char* vs, const char* fs);
 
 // TGA: несжатый (2) и RLE (10), 24/32 бит; на выходе RGBA сверху вниз
-static bool decodeTga(const std::vector<uint8_t>& d, std::vector<uint8_t>& out, int& w, int& h) {
+bool decodeTga(const std::vector<uint8_t>& d, std::vector<uint8_t>& out, int& w, int& h) {
     if (d.size() < 18) return false;
     int type = d[2], bpp = d[16] / 8; w = d[12] | d[13] << 8; h = d[14] | d[15] << 8;
     bool top = d[17] & 0x20;
-    if ((type != 2 && type != 10) || (bpp != 3 && bpp != 4) || w <= 0 || h <= 0) return false;
+    if (d[1] || (type != 2 && type != 10) || (d[16] != 24 && d[16] != 32) ||
+        w <= 0 || h <= 0 || w > 4096 || h > 4096 || (d[17] & 0xC0)) return false;
     size_t p = 18 + d[0], n = (size_t)w * h;
+    if (type == 2 && p + n * bpp > d.size()) return false;
     std::vector<uint8_t> px(n * 4);
     auto put = [&](size_t i, const uint8_t* s) { px[i * 4] = s[2]; px[i * 4 + 1] = s[1]; px[i * 4 + 2] = s[0]; px[i * 4 + 3] = bpp == 4 ? s[3] : 255; };
     if (type == 2) {
-        if (p + n * bpp > d.size()) return false;
         for (size_t i = 0; i < n; i++) put(i, &d[p + i * bpp]);
     } else {
         size_t i = 0;
         while (i < n && p < d.size()) {
             int c = d[p++], k = (c & 127) + 1;
+            if (i + k > n || p + ((c & 128) ? 1 : k) * bpp > d.size()) return false;
             if (c & 128) { if (p + bpp > d.size()) break; for (int j = 0; j < k && i < n; j++) put(i++, &d[p]); p += bpp; }
             else for (int j = 0; j < k && i < n && p + bpp <= d.size(); j++, p += bpp) put(i++, &d[p]);
         }
+        if (i != n) return false;
+    }
+    if (d[17] & 0x10) {
+        for (size_t y = 0; y < (size_t)h; ++y) for (int x = 0; x < w / 2; ++x)
+            for (int k = 0; k < 4; ++k)
+                std::swap(px[(y*w+x)*4+k], px[(y*w+w-1-x)*4+k]);
     }
     out.resize(n * 4);
     for (int y = 0; y < h; y++) memcpy(&out[(size_t)y * w * 4], &px[(size_t)(top ? y : h - 1 - y) * w * 4], (size_t)w * 4);

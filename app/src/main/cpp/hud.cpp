@@ -7,6 +7,8 @@
 // hud_bars.aix: каждая дуга — спрайт-кольцо hud_stats_bar (верхняя половина яркая), повёрнутый
 //   на угол из кривой rotation и обрезанный многоугольником clipping. Значение 0..1 двигает угол.
 #include "hud.h"
+#include "menu.h"
+#include <sstream>
 #include "dds.h"
 #include "level.h"
 #include <algorithm>
@@ -91,7 +93,7 @@ void Hud::begin(const float* mvp, float ySign) {
 
 void Hud::bindAt(int at) {
     if (at == curAt) return;
-    glBindTexture(GL_TEXTURE_2D, at ? xtex : tex); curAt = at;
+    glBindTexture(GL_TEXTURE_2D, at == 2 ? frameTex : at ? xtex : tex); curAt = at;
 }
 
 void Hud::sprite(const char* name, float cx, float cy, float h, float r, float g, float b, float a, float rot) {
@@ -108,6 +110,7 @@ void Hud::spriteRect(const char* name, float cx, float cy, float w, float h, flo
     const Spr& s = it->second;
     bindAt(s.at);
     float sc = s.at ? xScale : texScale, tw = s.at ? xW : texW, th = s.at ? xH : texH;
+    if (s.at == 2) { sc = frameScale; tw = frameW; th = frameH; }
     glUniform4f(uRect, cx, cy, w, h);
     float ang = rot * 6.2831853f;
     glUniform2f(uRot, cosf(ang), sinf(ang));
@@ -120,13 +123,21 @@ void Hud::spriteRect(const char* name, float cx, float cy, float w, float h, flo
 }
 
 void Hud::loadXray(const Archives& A, int lang) {
-    if (lang == xLang && xtex) return;
-    std::string base = lang == 1 ? "xray" : "xray_ru";
+    story = {};
+    if (lang != frameLang || !frameTex) {
+        if ((lang != 1 && loadAux(A, "frame_ru", 2)) || loadAux(A, "frame", 2)) frameLang = lang;
+    }
+    if (lang != xLang || !xtex) {
+        if ((lang != 1 && loadAux(A, "xray_ru", 1)) || loadAux(A, "xray", 1)) xLang = lang;
+    }
+}
+
+bool Hud::loadAux(const Archives& A, const std::string& base, int slot) {
     std::vector<uint8_t> d;
-    if (!A.read("data/textures/animatix/output/" + base + ".hat", d)) { base = "xray"; if (!A.read("data/textures/animatix/output/xray.hat", d)) { LOGI("hud: нет xray.hat"); return; } }
+    if (!A.read("data/textures/animatix/output/" + base + ".hat", d)) return false;
     std::vector<uint8_t> t; Image img;
-    if (!A.read("data/textures/animatix/output/_" + base + "_output.dds", t) || !decodeDDS(t, img, 1024)) { LOGI("hud: нет атласа %s", base.c_str()); return; }
-    for (auto it = spr.begin(); it != spr.end();) { if (it->second.at == 1) it = spr.erase(it); else ++it; }
+    if (!A.read("data/textures/animatix/output/_" + base + "_output.dds", t) || !decodeDDS(t, img, 1024)) { LOGI("hud: нет атласа %s", base.c_str()); return false; }
+    for (auto it = spr.begin(); it != spr.end();) { if (it->second.at == slot) it = spr.erase(it); else ++it; }
     std::string s(d.begin(), d.end());
     float full = 1024;
     size_t i = 0;
@@ -137,20 +148,26 @@ void Hud::loadXray(const Archives& A, int lang) {
         if (tx != std::string::npos) { float fw, fh; if (sscanf(line.c_str() + tx + 9, "%f %f", &fw, &fh) == 2 && fw > 0) full = fw; continue; }
         size_t dot = line.find(".sprite"), k = line.find(" Sprite ");
         if (dot == std::string::npos || k == std::string::npos) continue;
-        Spr r; r.at = 1;
+        Spr r; r.at = slot;
         if (sscanf(line.c_str() + k + 8, "%f %f %f %f", &r.x, &r.y, &r.w, &r.h) == 4) spr[line.substr(0, dot)] = r;
     }
-    if (!xtex) glGenTextures(1, &xtex);
-    glBindTexture(GL_TEXTURE_2D, xtex);
+    GLuint& target = slot == 2 ? frameTex : xtex;
+    if (!target) glGenTextures(1, &target);
+    glBindTexture(GL_TEXTURE_2D, target);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, img.w, img.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.rgba.data());
     glGenerateMipmap(GL_TEXTURE_2D);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    xScale = img.w / full; xW = (float)img.w; xH = (float)img.h; xLang = lang; curAt = -1;
-    LOGI("hud: атлас сканера %s %dx%d", base.c_str(), img.w, img.h);
+    if (slot == 2) { frameScale = img.w / full; frameW = (float)img.w; frameH = (float)img.h; }
+    else { xScale = img.w / full; xW = (float)img.w; xH = (float)img.h; }
+    curAt = -1;
+    LOGI("hud: atlas %s %dx%d", base.c_str(), img.w, img.h);
+    return true;
 }
+
+#include "hud_story.inc"
 
 // сканер M.E.U. (animatix/hud/xray.aix, xray_scan.aix, xray_scan2.aix): квадрат высотой с экран по центру, y вверх
 void Hud::drawScan(int W, int H, const HudState& st, float time) {
@@ -426,6 +443,12 @@ void Hud::drawPanels(const float* bars, const float* stats, const HudState& st, 
 }
 
 void Hud::destroy() {
+    if (frameTex) glDeleteTextures(1, &frameTex);
+    if (xtex) glDeleteTextures(1, &xtex);
+    xtex = frameTex = 0;
+    frameLang = xLang = curAt = -1;
+    spr.clear();
+    story = {};
     if (tex) glDeleteTextures(1, &tex);
     if (prog) glDeleteProgram(prog);
     if (polyProg) glDeleteProgram(polyProg);

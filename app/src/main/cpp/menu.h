@@ -25,6 +25,7 @@ struct MenuAction {
 };
 
 struct DebugFlags { bool god = false, infAmmo = false, noEnemies = false; float sens = 1.f; int lang = 0; /* 0 — русский, 1 — English */
+                    bool unlockAll = false; // временно, без записи в menu.cfg
                     float fov = 70.f, gunFov = 58.f; /* угол обзора камеры и оружия, градусы */
                     bool vibro = true; /* вибрация при уроне и взрывах */ bool nmaps = true; /* карты нормалей и блики */
                     // графика: доля разрешения 3D, свечение, дальность (0 близко, 1 средне, 2 далеко), динамический свет,

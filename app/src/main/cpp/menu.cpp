@@ -383,27 +383,26 @@ void Menu::optSet(int id, float v01) {
 }
 
 void Menu::buildPages() {
+    const bool canResume = !pages.empty() && !pages[0].items.empty() && pages[0].items[0].enabled;
     pages.clear();
     bool en = flags.lang == 1;
     // 0 — главное (как в оригинале: недоступные пункты полупрозрачные)
     Page m;
     m.items = {{str("UI_menu_resume_game", en ? "Resume game" : "Продолжить игру"), 1, false}, {str("UI_menu_new_game", en ? "New game" : "Новая игра"), 2},
-               {str("UI_menu_load_game", en ? "Load game" : "Загрузить игру"), 3, false}, {str("UI_menu_options", en ? "Options" : "Настройка"), 4, true, true},
+               {T("Читы", "Cheats"), 56, true, true}, {str("UI_menu_options", en ? "Options" : "Настройка"), 4, true, true},
                {str("UI_menu_extras", en ? "Extras" : "Дополнительно"), 5, true, true}, {T("Каналы dimobox", "dimobox channels"), 8},
                {str("UI_menu_exit", en ? "Exit game" : "Выход из игры"), 6}};
     m.sub = str("UI_menu_local_profile", en ? "Local profile" : "Локальный профиль") + ": dimobox";
+    m.items[0].enabled = canResume;
     pages.push_back(m);
     const std::string on = T("вкл", "on"), off = T("выкл", "off"), back = T("Назад", "Back");
     // 1 — вместо новой игры: отладочные тесты
-    Page t; t.title = T("Отладочные тесты", "Debug tests"); t.large = true;
+    Page t; t.title = T("Выбор уровня", "Level select"); t.large = true;
     for (size_t i = 0; i < levels.size(); i++) {
         std::string l = levels[i];
         size_t e = l.find_last_of('/'), b = l.find_last_of('/', e - 1);
         t.items.push_back({T("Уровень: ", "Level: ") + l.substr(b + 1, e - b - 1), 100 + (int)i});
     }
-    t.items.push_back({T("Бессмертие: ", "God mode: ") + (flags.god ? on : off), 10});
-    t.items.push_back({T("Бесконечная энергия: ", "Infinite ammo: ") + (flags.infAmmo ? on : off), 11});
-    t.items.push_back({T("Без врагов: ", "No enemies: ") + (flags.noEnemies ? on : off), 12});
     t.items.push_back({back, 0});
     pages.push_back(t);
     // 2 — настройка
@@ -508,6 +507,17 @@ void Menu::buildPages() {
         {T("Текстуры при загрузке карты","Textures apply on map load"),-1,false},
         {back,13}};
     pages.push_back(display);
+    Page cheats; cheats.large = true; cheats.title = T("Читы", "Cheats");
+    cheats.items = {
+        CB(T("Открыть всё", "Unlock all"),57,flags.unlockAll),
+        CB(T("Бессмертие", "God mode"),10,flags.god),
+        CB(T("Бесконечная энергия", "Infinite ammo"),11,flags.infAmmo),
+        CB(T("Без врагов при загрузке", "No enemies on load"),12,flags.noEnemies),
+        {T("U  /  Терминал улучшений", "U  /  Upgrade terminal"),-1,false},
+        {T("Первое улучшение открывает слот 3", "First upgrade opens slot 3"),-1,false},
+        {T("Чит не меняет покупки и XP", "Unlocking keeps purchases and XP"),-1,false},
+        {back,0}};
+    pages.push_back(cheats);
 }
 
 void Menu::storyCue(bool opening) {
@@ -575,7 +585,7 @@ void Menu::showPage(int p) {
 
 void Menu::activate(int id) {
     if (id < 0) return;
-    bool toggle = (id >= 10 && id <= 12) || (id >= 20 && id <= 45) || (id >= 60 && id <= 80);
+    bool toggle = (id >= 10 && id <= 12) || (id >= 20 && id <= 45) || id == 57 || (id >= 60 && id <= 81);
     if (toggle) sfx(sAccept.ok() ? sAccept : sClick, 0.8f); else { sfx(sClick, 0.8f); sfx(sButton, 0.5f); }
     int to = -1;
     if (id == 0) to = 0;
@@ -587,6 +597,7 @@ void Menu::activate(int id) {
     else if (id == 1) pending.type = MenuAction::Resume;
     else if (id == 8) to = 5;
     else if (id == 9) to = 6;
+    else if (id == 56) to = 14;
     else if (id >= 13 && id <= 19) to = id - 6;
     else if ((id >= 46 && id <= 49) || id == 53 || id == 55) {
         if (id == 53) flags.resetGraphics();
@@ -605,7 +616,8 @@ void Menu::activate(int id) {
         return;
     }
     else if (id >= 100) { pending.type = MenuAction::StartLevel; pending.level = id - 100; }
-    else if (id == 10 || id == 11 || id == 12 || id == 20 || id == 21 || id == 22 || id == 23 || id == 24 || id == 25 || (id >= 30 && id <= 45) || (id >= 60 && id <= 81)) {
+    else if (id == 57 || id == 10 || id == 11 || id == 12 || id == 20 || id == 21 || id == 22 || id == 23 || id == 24 || id == 25 || (id >= 30 && id <= 45) || (id >= 60 && id <= 81)) {
+        if (id == 57) flags.unlockAll = !flags.unlockAll;
         if (id == 81) flags.lowCostWet = !flags.lowCostWet;
         if (id == 76) flags.fxaa = !flags.fxaa;
         if (id == 77) flags.texUpscale = !flags.texUpscale;
@@ -643,7 +655,7 @@ void Menu::activate(int id) {
         if (id == 12) flags.noEnemies = !flags.noEnemies;
         if (id == 20) { flags.sens += 0.2f; if (flags.sens > 2.05f) flags.sens = 0.4f; }
         int keep = page; buildPages(); page = keep;
-        if (id >= 20 || id == 36) saveCfg();
+        if (id >= 20 && id != 57) saveCfg();
         return;
     }
     if (to < 0 && pending.type == MenuAction::None) return;

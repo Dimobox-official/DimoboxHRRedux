@@ -239,7 +239,8 @@ public:
 
 private:
     int loadModel(const Archives& A, const std::string& rhmPath);
-    int material(const Archives& A, const std::string& dir, const std::string& name, const std::string& hint = "");
+    int material(const Archives& A, const std::string& dir, const std::string& name,
+                 const std::string& hint = "", const std::string& emissiveHint = "");
     void addInstance(int model, const float* m, bool collide);
     std::vector<LevelLight> lights;
     AreaLight area; bool areaSet = false, lightsDirty = false;
