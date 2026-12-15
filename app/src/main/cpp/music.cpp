@@ -13,7 +13,9 @@
 
 static uint32_t rd32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
-bool decodeFsbVorbis(const std::vector<uint8_t>& b, const std::string& want, Pcm& out, const std::function<void(size_t)>& progress) {
+bool decodeFsbVorbis(const std::vector<uint8_t>& b, const std::string& want, Pcm& out,
+                     const std::function<void(size_t)>& progress, const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return false;
     if (b.size() < 0x40 || memcmp(b.data(), "FSB5", 4) != 0) return false;
     const uint8_t* d = b.data();
     uint32_t ver = rd32(d + 4), cnt = rd32(d + 8), sh = rd32(d + 12), nts = rd32(d + 16), ds = rd32(d + 20), codec = rd32(d + 24);
@@ -84,6 +86,7 @@ bool decodeFsbVorbis(const std::vector<uint8_t>& b, const std::string& want, Pcm
     int idle = 0, stall = 0;   // stall — нет ни входа, ни выхода (кодек завис на плохом setup)
     LOGI("music: %s — декодирую (setup %08x, %d Гц, %d кан.)", want.c_str(), s.crc, s.rate, s.ch);
     while (!outEos && idle < 2000 && stall < 2500) {
+        if (cancel && cancel->load()) break;
         stall++;
         if (!inEos) {
             ssize_t bi = AMediaCodec_dequeueInputBuffer(c, 2000);
@@ -130,7 +133,7 @@ bool decodeFsbVorbis(const std::vector<uint8_t>& b, const std::string& want, Pcm
                     if (n) memcpy(&out.s[done], buf + info.offset, n * 2);
                     done += n;
                 }
-                if (progress) progress(done / och);
+                if (progress && s.len) progress(done / och);
             }
             AMediaCodec_releaseOutputBuffer(c, ob, false);
             if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) outEos = true;
@@ -143,7 +146,10 @@ bool decodeFsbVorbis(const std::vector<uint8_t>& b, const std::string& want, Pcm
     if (stall >= 2500) LOGI("music: %s — декодер завис, бросаю", want.c_str());
     AMediaCodec_stop(c);
     AMediaCodec_delete(c);
-    out.s.resize(done);
+    if (cancel && cancel->load()) return false;
+    // У потока кино буфер уже передан микшеру. Размер и адрес во время чтения не меняем.
+    if (!cancel || !s.len) out.s.resize(done);
+    if (!done) return false;
     int pk = 0; double rms = 0;
     for (size_t i = 0; i < out.s.size(); i += 97) { int x = abs((int)out.s[i]); pk = std::max(pk, x); rms += (double)x * x; }
     rms = sqrt(rms / std::max<size_t>(1, out.s.size() / 97));

@@ -35,7 +35,7 @@ public class MainActivity extends NativeActivity {
         loading.setTextColor(0xff63ebdf);
         loading.setTextSize(20);
         loading.setGravity(Gravity.CENTER);
-        loading.setText("DIMObox    /    BETA 38\n\nЗагрузка ресурсов и шейдеров…");
+        loading.setText("DIMObox    /    BETA 39\n\nЗагрузка ресурсов и шейдеров…");
         addContentView(loading,new FrameLayout.LayoutParams(-1,-1));
         try {
             android.util.DisplayMetrics dm = new android.util.DisplayMetrics();

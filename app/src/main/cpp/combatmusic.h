@@ -30,4 +30,5 @@ private:
 
 // один сэмпл FSB5 из архива (через locate — только нужные байты), декодирует Vorbis
 bool decodeFsbSampleFromArchive(const Archives& A, const std::string& path, const std::string& name, Pcm& out, bool prefix = false,
-                                 const std::function<void(size_t)>& progress = nullptr);
+                                 const std::function<void(size_t)>& progress = nullptr,
+                                 const std::atomic<bool>* cancel = nullptr);

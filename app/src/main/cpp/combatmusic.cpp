@@ -10,25 +10,35 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "HRMobile", __VA_ARGS__)
 
 static uint32_t r32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static bool preadN(int fd, void* dst, size_t n, uint64_t at) {
+static bool preadN(int fd, void* dst, size_t n, uint64_t at, const std::atomic<bool>* cancel) {
     uint8_t* d = (uint8_t*)dst;
-    while (n) { ssize_t r = pread(fd, d, n, (off_t)at); if (r <= 0) return false; d += r; n -= (size_t)r; at += (uint64_t)r; }
+    // У некоторых SAF-провайдеров чтение большого трека заметно дольше
+    // кадра. Проверять отмену между порциями, не только при смене трека.
+    while (n) {
+        if (cancel && cancel->load()) return false;
+        ssize_t r = pread(fd, d, std::min<size_t>(n, 256 * 1024), (off_t)at);
+        if (r <= 0) return false;
+        d += r; n -= (size_t)r; at += (uint64_t)r;
+    }
     return true;
 }
 
 bool decodeFsbSampleFromArchive(const Archives& A, const std::string& path, const std::string& want, Pcm& out, bool prefix,
-                                 const std::function<void(size_t)>& progress) {
+                                 const std::function<void(size_t)>& progress,
+                                 const std::atomic<bool>* cancel) {
+    auto cancelled = [cancel]() { return cancel && cancel->load(); };
+    if (cancelled()) return false;
     int fd = -1;
     uint64_t off = 0, size = 0;
     std::vector<uint8_t> all;
     if (!A.locate(path, fd, off, size)) {
-        if (!A.read(path, all)) return false;
+        if (cancelled() || !A.read(path, all) || cancelled()) return false;
         size = all.size();
         fd = -1;
     }
     auto read = [&](void* dest, size_t count, uint64_t position) {
-        if (position > size || count > size - position) return false;
-        if (fd >= 0) return preadN(fd, dest, count, off + position);
+        if (cancelled() || position > size || count > size - position) return false;
+        if (fd >= 0) return preadN(fd, dest, count, off + position, cancel);
         memcpy(dest, all.data() + position, count);
         return true;
     };
@@ -38,13 +48,15 @@ bool decodeFsbSampleFromArchive(const Archives& A, const std::string& path, cons
     const uint32_t hdr = ver == 1 ? 0x3C : 0x40;
     const uint64_t dataStart = (uint64_t)hdr + sh + nts;
     if (dataStart > size || ds > size - dataStart || cnt > sh / 8 || (nts && cnt > nts / 4)) return false;
+    if (dataStart > SIZE_MAX || cancelled()) return false;
     const size_t headersEnd = (size_t)hdr + sh;
     std::vector<uint8_t> h((size_t)dataStart);
     if (!read(h.data(), h.size(), 0)) return false;
     struct S { std::string name; size_t hs, he; uint32_t doff; };
     std::vector<S> v;
     size_t o = hdr;
-    for (uint32_t i = 0; i < cnt && o + 8 <= hdr + sh; i++) {
+    for (uint32_t i = 0; i < cnt && o + 8 <= headersEnd; i++) {
+        if (cancelled()) return false;
         S s; s.hs = o;
         uint64_t q = r32(&h[o]) | ((uint64_t)r32(&h[o + 4]) << 32); o += 8;
         s.doff = (uint32_t)(((q >> 7) & ((1u << 27) - 1)) * 32);
@@ -79,14 +91,15 @@ bool decodeFsbSampleFromArchive(const Archives& A, const std::string& path, cons
     if (s.doff >= end || end > ds) return false;
     uint32_t len = end - s.doff, shN = (uint32_t)(s.he - s.hs);
     // мини-банк: заголовок FSB5 с одним сэмплом (смещение 0, без таблицы имён) + его данные
-    std::vector<uint8_t> b(hdr + shN + len);
+    if (cancelled() || (uint64_t)hdr + shN + len > SIZE_MAX) return false;
+    std::vector<uint8_t> b((size_t)hdr + shN + len);
     memcpy(b.data(), h.data(), hdr);
     uint32_t one = 1, zero = 0;
     memcpy(&b[8], &one, 4); memcpy(&b[12], &shN, 4); memcpy(&b[16], &zero, 4); memcpy(&b[20], &len, 4);
     memcpy(&b[hdr], &h[s.hs], shN);
     uint64_t q; memcpy(&q, &b[hdr], 8); q &= ~(((uint64_t)((1u << 27) - 1)) << 7); memcpy(&b[hdr], &q, 8);
-    if (!read(&b[hdr + shN], len, dataStart + s.doff)) return false;
-    return decodeFsbVorbis(b, "", out, progress);
+    if (!read(&b[(size_t)hdr + shN], len, dataStart + s.doff) || cancelled()) return false;
+    return decodeFsbVorbis(b, "", out, progress, cancel) && !cancelled();
 }
 
 namespace {
@@ -142,17 +155,17 @@ void CombatMusic::start(const Archives& A, Mixer* m, const std::vector<std::stri
     worker = std::thread([target, &A, ambient, choices]() {
         setpriority(PRIO_PROCESS, gettid(), 12);
         if (!ambient.sample.empty() &&
-            decodeFsbSampleFromArchive(A, ambient.bank, ambient.sample, target->ambient, true)) {
+            decodeFsbSampleFromArchive(A, ambient.bank, ambient.sample, target->ambient, true, nullptr, &target->cancel)) {
             target->ambientReady = true;
             LOGI("music: ambient %s ready", ambient.sample.c_str());
         }
         for (const auto& choice : choices) {
             if (target->cancel) break;
-            if (!decodeFsbSampleFromArchive(A, choice.bank, choice.sample, target->combat)) continue;
+            if (!decodeFsbSampleFromArchive(A, choice.bank, choice.sample, target->combat, false, nullptr, &target->cancel)) continue;
             LOGI("music: combat %s ready in %s", choice.sample.c_str(), choice.bank);
             target->combatReady = true;
             if (!target->cancel && choice.endingBank &&
-                decodeFsbSampleFromArchive(A, choice.endingBank, choice.ending, target->ending, true)) target->endingReady = true;
+                decodeFsbSampleFromArchive(A, choice.endingBank, choice.ending, target->ending, true, nullptr, &target->cancel)) target->endingReady = true;
             break;
         }
     });
@@ -165,7 +178,9 @@ void CombatMusic::update(float dt, bool combat) {
     const bool ready = job->combatReady;
     const bool want = ready && calm < after;
     if (want && !fightActive) {
-        if (endVoice) mix->stopVoice(endVoice);
+        // Не оставлять затухающий голос без ID: stop() при смене карты
+        // может освободить job->ending ещё до очередного аудиокадра.
+        if (endVoice) mix->stopVoice(endVoice, 0.f);
         endVoice = 0;
         LOGI("music: combat transition on");
     } else if (!want && fightActive) {

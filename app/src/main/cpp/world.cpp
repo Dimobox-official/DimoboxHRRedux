@@ -51,11 +51,23 @@ static void slerp(const float* a, const float* b, float t, float* r) {
     for (int i = 0; i < 4; i++) r[i] = a[i] * k0 + bb[i] * k1;
 }
 
-void World::clear() { ents.clear(); byName.clear(); pending.clear(); time = 0; unknownFuncs = 0; levelDone = false; levelNext.clear(); }
+void World::clear() {
+    doors.clear();
+    ents.clear(); byName.clear(); pending.clear(); liftFloors.clear(); time = 0; unknownFuncs = 0; levelDone = false; levelNext.clear();
+    lookHints.clear(); currentHint = currentLook = -1; checkLookAt = lookSince = 0;
+}
 
 int World::add(const Ent& e) {
     int id = (int)ents.size();
     ents.push_back(e);
+    // Загрузчик передаёт name, chain и ext в нижнем регистре. Не собирать
+    // строку и не переводить её заново для каждого объекта на каждом кадре.
+    ents.back().upgradeMachine = e.name.find("upgrade_machine") != std::string::npos ||
+        e.ext.find("upgrade_machine") != std::string::npos || e.chain.find("upgrade_machine") != std::string::npos;
+    if (e.kind == Ent::Button && e.parent >= 0 && e.parent < id) {
+        int lift = ents[e.parent].parent;
+        ents.back().liftButton = lift >= 0 && lift < id && ents[lift].kind == Ent::Lift;
+    }
     if (!e.name.empty()) byName.emplace(e.name, id);
     if (e.parent >= 0 && e.parent < id) ents[e.parent].kids.push_back(id);
     return id;
@@ -70,19 +82,40 @@ static int childByName(const std::vector<Ent>& ents, int e, const std::string& n
 
 int World::find(int from, const std::string& path) const {
     if (path.empty() || path == ".") return from;
-    int cur; std::string rest;
-    if (path.compare(0, 2, "..") == 0) {
-        cur = from >= 0 ? ents[from].parent : -1;
-        rest = path.substr(2);
-        if (!rest.empty() && rest[0] == '.') rest = rest.substr(1);
-        if (rest.empty()) return cur;
-    } else if (path[0] == '.') { cur = from; rest = path.substr(1); }
-    else {
+    auto descend = [&](int cur, size_t offset) {
+        while (cur >= 0 && offset < path.size()) {
+            size_t dot = path.find('.', offset);
+            cur = childByName(ents, cur, path.substr(offset, dot - offset));
+            if (dot == std::string::npos) break;
+            offset = dot + 1;
+        }
+        return cur;
+    };
+    if (path[0] == '.') {
+        // Один и тот же поиск для действий и ControlledObjects: например,
+        // .mesh у lift_path — сосед, .on_door_closed у створки — у лифта.
+        bool parent = path.size() > 1 && path[1] == '.';
+        int scope = parent && from >= 0 ? ents[from].parent : from;
+        size_t start = parent ? 2 : 1;
+        if (start < path.size() && path[start] == '.') ++start;
+        for (int k = 0; scope >= 0 && k <= 4; ++k, scope = ents[scope].parent) {
+            int id = descend(scope, start);
+            if (id >= 0) return id;
+            if (ents[scope].kind == Ent::Lift) break; // не перейти в соседнюю кабину
+        }
+        return -1;
+    }
+    int cur;
+    size_t dot = path.find('.');
+    {
         // первое имя: среди своих, у соседей, затем на всём уровне
-        size_t dot = path.find('.');
         std::string first = path.substr(0, dot);
-        rest = dot == std::string::npos ? "" : path.substr(dot + 1);
         cur = childByName(ents, from, first);
+        // mesh.blocker_000 у кнопки принадлежит её кабине, даже если
+        // соседняя кабина с тем же именем в данный момент ближе.
+        if (cur < 0 && dot != std::string::npos && from >= 0 &&
+            ents[from].parent >= 0 && ents[ents[from].parent].name == first)
+            cur = ents[from].parent;
         if (cur < 0 && from >= 0 && ents[from].parent >= 0) cur = childByName(ents, ents[from].parent, first);
         if (cur < 0) {
             auto r = byName.equal_range(first);
@@ -106,12 +139,7 @@ int World::find(int from, const std::string& path) const {
         }
         if (cur < 0) return -1;
     }
-    while (!rest.empty() && cur >= 0) {
-        size_t dot = rest.find('.');
-        cur = childByName(ents, cur, rest.substr(0, dot));
-        rest = dot == std::string::npos ? "" : rest.substr(dot + 1);
-    }
-    return cur;
+    return dot == std::string::npos ? cur : descend(cur, dot + 1);
 }
 
 void World::fire(int e, const std::string& ev) {
@@ -122,9 +150,8 @@ void World::fire(int e, const std::string& ev) {
     std::vector<EntAct> acts = it->second;   // копия: действия могут менять объекты
     for (auto& a : acts) {
         int t = find(e, a.obj);
-        // ".имя" / "..имя" из вложенного объекта (двери лифта -> .on_door_closed у самого лифта): ищем и у предков
-        for (int up = ents[e].parent, k = 0; t < 0 && !a.obj.empty() && a.obj[0] == '.' && up >= 0 && k < 4; up = ents[up].parent, k++) t = find(up, a.obj);
-        if (t < 0 && liftRef(e, a.obj)) continue;   // on_activate/on_arrive/... лифта (script_object из lift.nut — не создаются)
+        if (t < 0 && (a.func.empty() || a.func.rfind("Activate(", 0) == 0) &&
+            liftRef(e, a.obj, a.delay)) continue;   // виртуальный script_object из lift.nut
         if (t < 0) { if (unknownFuncs++ < 30 || traceScripts()) LOGI("world: %s.%s — нет объекта '%s' (%s)", ents[e].name.c_str(), ev.c_str(), a.obj.c_str(), a.func.c_str()); continue; }
         if (traceScripts()) LOGI("event link #%d -> #%d %s delay=%.3f %s", e, t, a.obj.c_str(), a.delay, a.func.empty() ? "Activate()" : a.func.c_str());
         const Ent& dst = ents[t];
@@ -194,25 +221,28 @@ void World::call(int e, const std::string& fn) {
         size_t p = f.find("TYPE_");
         if (p != std::string::npos) { std::string ty = f.substr(p + 5); ty = ty.substr(0, ty.find(')')); childrenOfType(e, ty, f[0] == 'A'); }
     }
-    else if (f.rfind("SetUseable(", 0) == 0) E.unusable = !argBool(f);
+    else if (f.rfind("SetUseable(", 0) == 0) {
+        E.unusable = !argBool(f);
+        // OnButtonEnable может прийти после поездки, начатой внешним
+        // триггером, когда AutoActivate=false и игрок кнопку ещё не нажимал.
+        if (E.liftButton && !E.unusable && !E.buttonDisabled) {
+            E.active = true;
+            E.used = false;
+        }
+    }
     else if (f.rfind("AddObjectEvent(", 0) == 0) {   // AddObjectEvent(0.5, "Activate()")
         size_t q = f.find('"'), q2 = q == std::string::npos ? q : f.find('"', q + 1);
         if (q2 != std::string::npos) pending.push_back({time + std::max(0.f, (float)atof(f.c_str() + 15)), e, f.substr(q + 1, q2 - q - 1)});
     }
     else if (f.rfind("IterateChildren(", 0) == 0 && f.find("wakeup") != std::string::npos) { if (wakeCall) wakeCall(e); }
     else if (f.rfind("SetCurrentHint(", 0) == 0) {
-        int requested = (int)atof(f.c_str() + 15);
-        int best = -1; float bd = 1e30f;
-        for (size_t i = 0; i < ents.size(); ++i) {
-            const Ent& H = ents[i];
-            if (!H.story || H.storyLook || H.storyDone || H.destroyed || H.storyText.empty()) continue;
-            if (requested > 0 && H.hintId >= 0 && H.hintId != requested) continue;
-            float dx = H.m[12] - E.m[12], dy = H.m[13] - E.m[13], dz = H.m[14] - E.m[14];
-            float d = dx * dx + dy * dy + dz * dz;
-            if (d < bd) { bd = d; best = (int)i; }
+        // trigger.nut: адресат сам является контрольной точкой. Ближайшая реплика с ней не связана.
+        if (E.hintId >= 0) {
+            currentHint = e;
+            if (traceScripts()) LOGI("hint checkpoint: #%d %s id=%d", e, E.name.c_str(), E.hintId);
         }
-        if (best >= 0 && storyCall) { Ent& H = ents[best]; H.storyDone = H.storyOnce; storyCall(H); }
     }
+    else if (f.rfind("PassHint(", 0) == 0) { if (currentHint == e) currentHint = -1; }
     else if (f.rfind("SetPrivateVal(", 0) == 0) {
         // Логические флаги для проверок GetPrivateVal в ScriptActivate.
         size_t begin = f.find('"'), end = begin == std::string::npos ? begin : f.find('"', begin + 1);
@@ -238,6 +268,13 @@ void World::setActive(int e, bool on) {
     Ent& E = ents[e];
     if (E.destroyed) return;
     if (on && E.lostPowerFrom>=0) return;
+    if (E.name == "controller" && E.parent >= 0 && ents[E.parent].chain.find("|door|") != std::string::npos) {
+        // Запрос кнопки хранится пять секунд. Повторный вызов продлевает
+        // его, независимый запрос триггера действует, пока игрок внутри.
+        E.active = on;
+        E.offAt = on ? time + 5.f : -1.f;
+        return;
+    }
     if (on && E.kind == Ent::Generic && (E.name == "on_activate" || E.name == "on_arrive" || E.name == "on_door_closed" || E.name == "forcegodown" || E.name == "forcegoup")) {
         int L = E.parent;
         for (int k = 0; L >= 0 && ents[L].kind != Ent::Lift && k < 3; k++) L = ents[L].parent;
@@ -247,13 +284,18 @@ void World::setActive(int e, bool on) {
             return;
         }
     }
+    if (on && E.ext == "script_activate_ai_by_tag3" && wakeCall) {
+        // low3: winda_stop по сигналу из башни будит оставшихся агентов
+        // группы winda. Их координаты при этом не меняются.
+        for (size_t i = 0; i < ents.size(); ++i)
+            if (ents[i].kind == Ent::Spawn && ents[i].liftAgent && !ents[i].actor && !ents[i].destroyed)
+                wakeCall((int)i);
+    }
     if (E.shaker) { if (on) E.csT = 0; else E.csT = -1; }
+    if (!on && currentLook == e) currentLook = -1;
     if (on && E.story && !E.storyLook && (!E.storyOnce || !E.storyDone)) {
         E.storyDone = E.storyOnce;
-        if (storyCall) {
-            storyCall(E);
-            fire(e, "OnMessageShown");
-        }
+        if (storyCall) storyCall(E);
     }
     if (on && E.script) {   // ScriptActivate: защиты PrivateVal у владельца, затем вызовы по порядку
         int ow = E.parent >= 0 ? E.parent : e;
@@ -274,6 +316,7 @@ void World::setActive(int e, bool on) {
     if (on && !E.active && !E.snd.empty() && sound) sound(E.snd, &E.m[12]);
     bool was = E.active;
     E.active = on;
+    if (E.liftButton) E.buttonDisabled = !on;
     if (lvl && E.isCable()) lvl->setPowered(E.inst,on);
     if (E.fieldTrigger() && !on) {
         // A disabled trigger won't send OnLeave. Clear its live ray colliders explicitly.
@@ -339,6 +382,8 @@ void World::destroy(int e) {
     Ent& E = ents[e];
     if (E.destroyed) return;
     E.destroyed = true; E.active = false; E.t = -1;
+    if (currentHint == e) currentHint = -1;
+    if (currentLook == e) currentLook = -1;
     if (lvl) { if (E.inst >= 0) lvl->setHidden(E.inst, true); if (E.box >= 0) lvl->col.enableBox(E.box, false); }
     if (E.phys >= 0 && physCall) physCall(E.phys, "DestroySelf", 0);
     if (E.kind == Ent::Barrier && sound) sound("energy_barrier_stop", &E.m[12]);
@@ -389,8 +434,8 @@ bool World::pathAt(int id, float t, float* pos) const {
     return true;
 }
 
-void World::animStep(Ent& a, float dt) {
-    if (a.T.empty()) { a.t = -1; return; }
+void World::animStep(Ent& a, float dt, bool initializing) {
+    if (a.T.empty() || a.P.size() < a.T.size()*3 || a.Q.size() < a.T.size()*4) { a.t = -1; return; }
     float maxT = a.T.back();
     bool end = false;
     if (a.goal >= 0) {   // GoTo: к цели в любую сторону
@@ -441,7 +486,10 @@ void World::animStep(Ent& a, float dt) {
         if (c.phys >= 0 && physCall) continue;   // физ. предметы двигает Game
         place(id, M);
     }
-    if (end) { a.t = -1; a.goal = -1; fire((int)(&a - ents.data()), "OnPathCompleted"); }
+    if (end || initializing) {
+        a.t = -1; a.goal = -1;
+        if (!initializing) fire((int)(&a - ents.data()), "OnPathCompleted");
+    }
 }
 
 void World::build(Level& L) {
@@ -544,13 +592,38 @@ void World::build(Level& L) {
         if (E.active) { E.active = false; setActive((int)i, true); }
     }
     int nLift = 0;
-    for (size_t i = 0; i < ents.size(); i++) {   // лифт OnSpawn: двери, закрытые на этапе 0, — закрыть
+    liftFloors.clear();
+    for (size_t i = 0; i < ents.size(); i++) {
+        // Отдельные платформы, например спуск на 33 м в mid1, привязаны
+        // напрямую к animpath и не имеют родительского объекта lift.
+        if (ents[i].box >= 0 && ents[i].chain.find("|elevator|") != std::string::npos)
+            liftFloors.push_back(ents[i].box);
         if (ents[i].kind != Ent::Lift) continue;
         nLift++;
-        for (int d = 0; d < 8; d++)
-            if (!ents[i].liftDoor[d].empty() && ents[i].liftClose[0][d]) goTo(find((int)i, ents[i].liftDoor[d]), 1.f);
+        const int mesh = find((int)i, ".mesh");
+        if (mesh >= 0 && ents[mesh].box >= 0) liftFloors.push_back(ents[mesh].box);
+        for (int d = 0; d < 8; d++) {
+            if (ents[i].liftDoor[d].empty()) continue;
+            int path = find((int)i, "." + ents[i].liftDoor[d]);
+            if (path < 0 || ents[path].kind != Ent::Animpath) continue;
+            Ent& a = ents[path];
+            if (a.T.size() < 2 || a.ctrl.size() != 1) continue;
+            int door = find(path, a.ctrl.front());
+            if (door < 0 || ents[door].parent != mesh || ents[door].destroyed) continue;
+            // У lift_hospital и lift_industrial ключи задают готовые позы в
+            // осях пути. Повторное умножение на позу модели сдвигало створки
+            // на ширину кабины и дважды поворачивало правую створку.
+            a.usePos = true;
+            a.ctrlIds.assign(1, door);
+            // OnSpawn задаёт положение без события завершения и звука дверей.
+            a.t = ents[i].liftClose[0][d] ? a.T.back() : a.T.front();
+            a.goal = -1;
+            animStep(a, 0, true);
+        }
     }
     if (nLift) LOGI("world: лифтов %d", nLift);
+    updateDoors(true);
+    if (!doors.empty()) LOGI("world: door controllers %zu", doors.size());
     int nBlk = 0, nBeam = 0, nBtn = 0, nBtnOn = 0, nBar = 0;
     for (auto& E : ents) {
         if (E.kind == Ent::Blocker) nBlk++;
@@ -562,7 +635,7 @@ void World::build(Level& L) {
          ents.size(), byName.size(), boxes, anims, nBlk, nBeam, nBar, nBtn, nBtnOn);
 }
 
-void World::update(float dt, float* pl, const float* eye, const float* fwd) {
+void World::update(float dt, float* pl, const float* eye, const float* fwd, float* yaw) {
     time += dt;
     // опора под ногами — коробка (кабина лифта, платформа): после движения путей сдвигаем игрока вместе с ней
     int carry = -1; float c0[3] = {0, 0, 0};
@@ -593,19 +666,74 @@ void World::update(float dt, float* pl, const float* eye, const float* fwd) {
     if (carry >= 0) {
         float c1[3]; lvl->col.boxCenter(carry, c1);
         float d[3] = {c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]};
-        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 1.f) for (int k = 0; k < 3; k++) pl[k] += d[k];   // скачок (телепорт пути) — не везём
+        // Кабина B поднимается на 60 м за 5 с, на пике 18 м/с. При 10–15
+        // кадрах в секунду это больше метра. Скачок старта пути на 55–60 м
+        // по-прежнему не переносит пассажира.
+        float maxStep = 1.f;
+        if (dt > 0.05f && std::find(liftFloors.begin(), liftFloors.end(), carry) != liftFloors.end())
+            maxStep = std::min(3.f, 20.f * dt);
+        if (d[0]*d[0] + d[1]*d[1] + d[2]*d[2] < maxStep*maxStep)
+            for (int k = 0; k < 3; k++) pl[k] += d[k];
     }
-    if (!pl) return;
-    if (eye && fwd && storyCall) for (size_t i = 0; i < ents.size(); ++i) {
-        Ent& E = ents[i];
-        if (!E.story || !E.storyLook || !E.active || E.destroyed || (E.storyOnce && E.storyDone) || E.storyText.empty()) continue;
-        float d[3] = {E.m[12] - eye[0], E.m[13] - eye[1], E.m[14] + 0.6f - eye[2]};
-        float ds = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-        if (ds > 25.f || ds < 0.04f) continue;
-        float inv = 1.f / sqrtf(ds);
-        if (d[0] * fwd[0] * inv + d[1] * fwd[1] * inv + d[2] * fwd[2] * inv < 0.78f) continue;
-        E.storyDone = E.storyOnce;
-        storyCall(E);
+    if (!pl) { updateDoors(); return; }
+    // script_lookat_message: один текущий объект, проверка примерно каждые 0.1 с.
+    // В речевую очередь такие сообщения не попадают даже при MessageOnce=false.
+    if (eye && fwd && time >= checkLookAt) {
+        checkLookAt = time + .1f;
+        int next = -1;
+        float score = -2.f;
+        for (auto& hint : lookHints) {
+            Ent& E = ents[hint.ent];
+            const Ent* parent = hint.fromParent && E.parent >= 0 ? &ents[E.parent] : nullptr;
+            if (!E.active || E.destroyed || (parent && parent->destroyed)) {
+                hint.visible = false;
+                if (currentLook == hint.ent) currentLook = -1;
+                continue;
+            }
+            if (E.storyDone && currentLook != hint.ent && !hint.visible) continue;
+            float p[3] = {E.m[12], E.m[13], E.m[14]};
+            if (parent && lvl) {
+                float mn[3], mx[3];
+                if (lvl->instModelBox(parent->inst,mn,mx)) {
+                    const float* m = lvl->instM(parent->inst);
+                    for (int j=0; j<3; ++j) {
+                        p[j] = m[12+j];
+                        for (int k=0; k<3; ++k) p[j] += .5f*(mn[k]+mx[k])*m[k*4+j];
+                    }
+                } else if (parent->box >= 0) lvl->col.boxCenter(parent->box,p);
+            }
+            float d[3] = {p[0]-eye[0],p[1]-eye[1],p[2]-eye[2]};
+            const float dist = sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
+            const bool nearEnough = dist >= hint.minDist && dist <= hint.maxDist && dist > .001f;
+            if (currentLook == hint.ent && !nearEnough && !hint.keepBeyondRange) currentLook = -1;
+            if (!nearEnough && !hint.visible) continue;
+            float facing = d[0]*fwd[0]+d[1]*fwd[1];
+            if (hint.horizontal) facing /= std::max(.0001f,sqrtf(fwd[0]*fwd[0]+fwd[1]*fwd[1]));
+            else facing += d[2]*fwd[2];
+            bool visible = nearEnough && facing >= hint.cosAngle*dist;
+            if (visible && hint.trace && lvl) {
+                if (!parent) for (int k=0; k<3; ++k) d[k] -= fwd[k]*hint.radius;
+                const float len = sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
+                if (len > .001f) {
+                    for (float& x : d) x /= len;
+                    auto& c = lvl->col;
+                    float t;
+                    if (c.raycast(eye,d,len,t)) visible = parent &&
+                        ((c.lastBox >= 0 && c.lastBox == parent->box) || (c.lastOwner >= 0 && c.lastOwner == parent->inst));
+                }
+            }
+            if (visible == hint.visible) continue;
+            hint.visible = visible;
+            fire(hint.ent, visible ? "OnAppear" : "OnDissappear");
+            if (!visible || E.storyDone || E.destroyed || !E.active || E.storyText.empty() || currentLook == hint.ent) continue;
+            if (facing/dist > score) { score = facing/dist; next = hint.ent; }
+        }
+        if (next >= 0 && !ents[next].destroyed && ents[next].active) {
+            currentLook = next;
+            lookSince = time;
+            ents[next].storyDone = ents[next].storyOnce;
+            if (traceScripts()) LOGI("look hint: #%d %s", next, ents[next].storyText.c_str());
+        }
     }
     for (size_t i = 0; i < ents.size(); i++) {
         Ent& E = ents[i];
@@ -626,10 +754,81 @@ void World::update(float dt, float* pl, const float* eye, const float* fwd) {
         if (in != E.inside) {
             E.inside = in;
             if (in) LOGI("world: триггер %s", E.name.c_str());
+            if (in && !E.liftFrom.empty() && !E.liftTo.empty()) transferLift((int)i, pl, yaw);
             fire((int)i, in ? "OnEnter" : "OnLeave");
             if (in && E.once) setActive((int)i, false);
         }
     }
+    updateDoors();
+}
+
+void World::updateDoors(bool initialize) {
+    for (Door& d : doors) {
+        const Ent& owner = ents[d.owner];
+        if (owner.destroyed || ents[d.controller].destroyed) continue;
+        if (initialize) {
+            // Левые и правые створки заданы абсолютными позами в системе
+            // двери. У f_door_01 дополнительные створки включаются OnActivate.
+            for (int id : owner.kids) if (ents[id].kind == Ent::Animpath)
+                ents[id].usePos = true;
+        }
+        bool completed = d.busyUntil > 0 && time >= d.busyUntil;
+        if (completed) d.busyUntil = 0;
+        if (initialize || d.enabled != owner.active || (completed && !d.open)) {
+            d.enabled = owner.active;
+            for (int id : d.button) if (id >= 0 && !ents[id].destroyed) {
+                bool ready = d.enabled && !d.open && !d.busyUntil;
+                if (ready) { ents[id].used = false; ents[id].unusable = false; }
+                setActive(id, ready);
+            }
+        }
+        if (d.busyUntil > time) continue;
+        bool inside = d.area >= 0 && ents[d.area].active && !ents[d.area].destroyed && ents[d.area].inside;
+        // Для trigger_door используем уже рассчитанную Game::lockButtons
+        // безопасность зоны. Пока игрок в открытом проходе, не зажать его.
+        if (!d.open) for (int id : d.button) if (id >= 0 && ents[id].locked) inside = false;
+        bool open = d.enabled && (inside || ents[d.controller].active);
+        if (open == d.open) continue;
+        d.open = open;
+        d.busyUntil = time + std::max(.01f, d.duration);
+        for (int k = 0; k < 2; ++k) {
+            int path = open ? d.openPath[k] : d.closePath[k];
+            if (path >= 0 && ents[path].kind == Ent::Animpath) setActive(path, true);
+            int button = d.button[k];
+            if (open && button >= 0) {
+                ents[button].used = true;
+                ents[button].unusable = true;
+            }
+        }
+        if (d.occluder >= 0) setActive(d.occluder, !open);
+        fire(d.owner, open ? "OnOpen" : "OnClose");
+        if (traceScripts()) LOGI("door %.3f #%d %s", time, d.owner, open ? "open" : "close");
+    }
+}
+
+void World::transferLift(int trigger, float* player, float* yaw) {
+    // mid3: в двух шахтах по две независимые кабины. В момент входа
+    // в trigger_lift_dirty_hack меняется система координат игрока.
+    const Ent& area = ents[trigger];
+    auto cabin = [&](const std::string& name) {
+        int lift = find(trigger, name);
+        if (lift < 0 || ents[lift].kind != Ent::Lift || ents[lift].destroyed) return -1;
+        int id = find(lift, ".mesh");
+        return id >= 0 && !ents[id].destroyed && ents[id].parent == lift ? id : -1;
+    };
+    int src = cabin(area.liftFrom), dst = cabin(area.liftTo);
+    if (src < 0 || dst < 0 || src == dst) {
+        LOGI("world: invalid transfer %s -> %s", area.liftFrom.c_str(), area.liftTo.c_str());
+        return;
+    }
+    float inverse[16], transform[16], point[3];
+    invAffine(ents[src].m, inverse);
+    mulM(ents[dst].m, inverse, transform);
+    for (int j = 0; j < 3; ++j)
+        point[j] = transform[j]*player[0] + transform[4+j]*player[1] + transform[8+j]*player[2] + transform[12+j];
+    memcpy(player, point, sizeof point);
+    if (yaw) *yaw += atan2f(transform[1], transform[0]);
+    LOGI("world: transfer %s -> %s (%.2f %.2f %.2f)", area.liftFrom.c_str(), area.liftTo.c_str(), point[0], point[1], point[2]);
 }
 
 void World::start() {
@@ -661,12 +860,20 @@ int World::usable(const float* eye, const float* fwd) const {
     int best = -1; float bd = 2.4f;
     for (size_t i = 0; i < ents.size(); i++) {
         const Ent& E = ents[i];
-        std::string kind = E.name + " " + E.chain + " " + E.ext;
-        for (char& c : kind) c = (char)tolower((unsigned char)c);
-        bool upgradeMachine = kind.find("upgrade_machine") != std::string::npos;
+        bool upgradeMachine = E.upgradeMachine;
         if ((E.kind != Ent::Button && !upgradeMachine) || E.destroyed || E.useCd > 0 || !E.active || E.locked || E.unusable) continue;
         float c[3] = {E.m[12] + E.m[8] * 1.3f, E.m[13] + E.m[9] * 1.3f, E.m[14] + E.m[10] * 1.3f};
-        if (upgradeMachine) {
+        if (E.liftButton) {
+            // У компактных панелей начало координат уже на высоте руки.
+            // Индикатор движется вместе с кабиной и отмечает саму кнопку.
+            for (int child : E.kids) if (ents[child].name == "green") {
+                memcpy(c, &ents[child].m[12], sizeof c);
+                break;
+            }
+        } else if (E.kind == Ent::Button && E.chain.find("button_panel_03_a_useable") != std::string::npos) {
+            // Эта панель крепится прямо на створку на высоте 1.5 м.
+            memcpy(c, &E.m[12], sizeof c);
+        } else if (upgradeMachine) {
             // The interactable display sits in front of the cabinet, at upgrade_000.
             bool behind=false;
             for (int child : E.kids) if (ents[child].name=="upgrade_000") {
@@ -696,7 +903,7 @@ void World::use(int e) {
     if (E.destroyed || E.useCd > 0) return;
     E.useCd = 1.5f;
     LOGI("world: использован %s%s", E.name.c_str(), E.locked ? " (заблокирован)" : "");
-    const int terminalCue = find(e, ".sound_onterminalactivated");
+    const int terminalCue = childByName(ents, e, "sound_onterminalactivated");
     if (terminalCue >= 0 && !ents[terminalCue].snd.empty()) {
         // Пульт запускает активацию через скрипт. Нативный Use включает тот же эмиттер один раз.
         ents[terminalCue].active = false;
@@ -721,17 +928,19 @@ void World::goTo(int e, float v) {
     float tg = i + 1 < n ? E.T[i] + (E.T[i + 1] - E.T[i]) * fr : E.T[n - 1];
     if (E.ctrlIds.empty()) for (auto& c : E.ctrl) { int id = find(e, c); if (id >= 0) E.ctrlIds.push_back(id); }
     float cur = E.t >= 0 ? E.t : E.prog;
+    bool starting = E.t < 0 && tg != cur;
     E.t = cur; E.goal = tg; E.dir = tg >= cur ? 1.f : -1.f;   // уже на месте — завершится на следующем шаге
     E.active = true;
+    if (starting) fire(e, "OnActivate");
     if (E.startEvents && tg != cur) fire(e, "OnPathStarted");
 }
 
 void World::liftSnd(int L, const char* path, bool on) {
-    int id = find(L, path);
+    int id = find(L, std::string(".") + path);
     if (id >= 0) { ents[id].active = false; if (on) setActive(id, true); }
     if (sound && on) {
         std::string p = path;
-        int mesh = find(L, "mesh");
+        int mesh = find(L, ".mesh");
         const float* at = mesh >= 0 ? &ents[mesh].m[12] : &ents[L].m[12];
         const char* s = p.find("door") != std::string::npos ? "lift_doors" : p.find("start") != std::string::npos ? "lift_start"
                       : p.find("stop") != std::string::npos ? "lift_stop" : "";
@@ -744,8 +953,12 @@ bool World::liftDoors(int L, float to) {
     for (int i = 0; i < 8; i++) {
         Ent& Lf = ents[L];
         if (Lf.liftDoor[i].empty() || Lf.liftClose[Lf.liftStage][i]) continue;   // CloseDoorNOnStageM == false — эти двери ходят
-        int id = find(L, Lf.liftDoor[i]);
-        if (id >= 0) { goTo(id, to); any = true; }
+        int id = find(L, "." + Lf.liftDoor[i]);
+        if (id >= 0 && ents[id].kind == Ent::Animpath && !ents[id].destroyed && !ents[id].T.empty()) {
+            // Раздвижные двери башни проходят четыре ключа с поворотом.
+            goTo(id, to * (float)(ents[id].T.size() - 1));
+            any = true;
+        }
         else if (unknownFuncs++ < 40) LOGI("world: лифт %s — нет двери '%s'", Lf.name.c_str(), Lf.liftDoor[i].c_str());
     }
     if (any) liftSnd(L, "mesh.lift_doors", true);
@@ -753,7 +966,7 @@ bool World::liftDoors(int L, float to) {
 }
 
 void World::liftGo(int L) {
-    int p = find(L, ents[L].liftPath);
+    int p = find(L, "." + ents[L].liftPath);
     if (p < 0 || ents[p].kind != Ent::Animpath) { LOGI("world: лифт %s — нет пути '%s'", ents[L].name.c_str(), ents[L].liftPath.c_str()); ents[L].liftRun = false; return; }
     ents[L].liftRun = true;
     if (ents[L].liftStage == 0) { fire(L, "OnLiftStage0"); goTo(p, 1.f); ents[L].liftStage = 1; }
@@ -761,7 +974,7 @@ void World::liftGo(int L) {
     LOGI("world: лифт %s едет (этап %d)", ents[L].name.c_str(), ents[L].liftStage);
     if (ents[L].name.find("high") == std::string::npos) liftSnd(L, "mesh.lift_start", true);
     liftSnd(L, "mesh.lift_running", true);
-    int btn = find(L, "mesh.button");
+    int btn = find(L, ".mesh.button");
     if (btn >= 0) pending.push_back({time + 0.1f, btn, "FireEvent(\"OnButtonDisable\")"});
 }
 
@@ -774,8 +987,8 @@ void World::liftCmd(int L, const std::string& w) {
         if (ents[L].liftDoorsOp) { ents[L].liftDoorsOp = false; if (ents[L].liftRun) liftGo(L); }
     } else if (w == "on_arrive") {
         ents[L].liftRun = false;
-        int btn = find(L, "mesh.button");
-        if (btn >= 0) fire(btn, "OnButtonEnable");
+        int btn = find(L, ".mesh.button");
+        if (btn >= 0 && !ents[btn].buttonDisabled) fire(btn, "OnButtonEnable");
         fire(L, "OnLiftArrive" + std::to_string(ents[L].liftStage));
         if (liftDoors(L, 0.f)) ents[L].liftDoorsOp = true;   // открыть
         liftSnd(L, "mesh.lift_stop", true);
@@ -804,16 +1017,20 @@ void World::childrenOfType(int e, const std::string& type, bool on) {
     }
 }
 
-bool World::liftRef(int e, const std::string& path) {
+bool World::liftRef(int e, const std::string& path, float delay) {
     size_t dot = path.find_last_of('.');
     std::string nm = dot == std::string::npos ? path : path.substr(dot + 1);
     for (auto& c : nm) c = (char)tolower((unsigned char)c);
     if (nm != "on_activate" && nm != "on_arrive" && nm != "on_door_closed" && nm != "forcegodown" && nm != "forcegoup") return false;
     std::string pre = dot == std::string::npos ? "" : path.substr(0, dot);
     int L = -1;
-    if (!pre.empty() && pre.find_first_not_of('.') != std::string::npos) { L = find(e, pre); if (L >= 0 && ents[L].kind != Ent::Lift) L = -1; }
+    if (!pre.empty() && pre.find_first_not_of('.') != std::string::npos) {
+        L = find(e, pre);
+        if (L < 0 || ents[L].kind != Ent::Lift) return false;
+    }
     for (int up = e, k = 0; L < 0 && up >= 0 && k < 6; up = ents[up].parent, k++) if (ents[up].kind == Ent::Lift) L = up;
     if (L < 0) return false;
+    if (delay > 0) { pending.push_back({time + delay, L, "__lift " + nm}); return true; }
     if ((nm == "forcegodown" || nm == "forcegoup") && (ents[L].liftRun || ents[L].liftDoorsOp)) { pending.push_back({time + 1.f, L, "__lift " + nm}); return true; }
     liftCmd(L, nm);
     return true;

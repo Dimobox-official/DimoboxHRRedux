@@ -9,7 +9,7 @@ console.log(cwd)
 const x86=process.env.HR_TEST_X86==='1'
 const pack=x86?'DimoboxHRRedux_x86':'DimoboxHRRedux_PC'
 for(const name of x86 ? ['DimoboxHRRedux.exe','assets'] : ['DimoboxHRRedux.exe','openxr_loader.dll','assets'])
- cpSync('../release_beta38/'+pack+'/'+name,cwd+'/'+name,{recursive:true})
+ cpSync('../release_beta39/'+pack+'/'+name,cwd+'/'+name,{recursive:true})
 const maps=process.argv.slice(2)
 if(!maps.length) maps.push('mid1','level2','dlc1_junkyard','level11','dlc1_crusher','dlc1_boss_arena','low3','low3b','low4','mid3','dlc1_factory','dlc1_factory_inside','dlc0_hall_surv','dlc0_pad_surv','dlc1_boss_arena_surv','dlc1_factory_inside_surv')
 const results=[]

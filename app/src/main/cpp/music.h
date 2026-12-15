@@ -3,6 +3,7 @@
 // по каналам и частоте, setup — из таблицы по CRC32 (fsb_vorbis_setup.h). Декодирует системный
 // декодер Android (AMediaCodec, audio/vorbis).
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -13,4 +14,5 @@
 // progress — по ходу декодирования (сколько кадров готово); буфер out.s выделяется сразу на всю длину,
 // поэтому звук можно играть, пока он ещё декодируется
 bool decodeFsbVorbis(const std::vector<uint8_t>& bank, const std::string& name, Pcm& out,
-                     const std::function<void(size_t)>& progress = nullptr);
+                     const std::function<void(size_t)>& progress = nullptr,
+                     const std::atomic<bool>* cancel = nullptr);

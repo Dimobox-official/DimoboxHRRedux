@@ -42,7 +42,9 @@ public:
     struct Item { float m[16]; int state; std::string extra; };
     void draw(const float* VP, const float* cam, const std::vector<Item>& items, float time);   // cam — позиция камеры
     // рекламный экран: m — матрица animatix, w×h — сетка (м, до масштаба), scene — holoScene(), seed — случайность экземпляра
-    struct Holo { float m[16]; float w, h; int scene; uint32_t seed; float alpha = 1; };
+    struct Holo { float m[16]; float w, h; int scene; uint32_t seed; float alpha = 1; bool paired = false; };
+    struct Frame { float center[3]{}, width, height; };
+    const Frame& panelFrame(int width, int height);
     int holoScene(const std::string& name);   // -1 — нет такой сцены
     void drawHolo(const float* VP, const float* cam, const std::vector<Holo>& items, float time);
     void destroy();
@@ -55,6 +57,7 @@ private:
     AixObj scene[4];   // нет питания, включена, нажата, заблокирована (враги рядом)
     std::vector<AixObj> holos; std::map<std::string, int> holoIdx;
     std::map<std::string, AixObj> fileCache;
+    std::map<std::pair<int,int>,Frame> frames;
     GLuint prog = 0, vao = 0, vbo = 0;
     GLint uMVP = -1, uC = -1, uAx = -1, uAy = -1, uUV = -1, uCol = -1, uClipC = -1, uClipX = -1, uClipY = -1;
     GLint uAd = -1;

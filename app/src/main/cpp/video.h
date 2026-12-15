@@ -25,6 +25,7 @@ public:
     bool started() const { return clockOn; }
     bool hasFrame() const { return frames > 0; }
     double duration() const { return nFrames * frameDt; }
+    void requestStop() { quit = true; }  // останавливаем оба декодера одновременно, до join
     void close();
     ~VideoPlayer() { close(); }
 private:

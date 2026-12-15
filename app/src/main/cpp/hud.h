@@ -35,6 +35,7 @@ public:
     bool init(const Archives& A);
     // прицел и метка попадания — поверх экрана
     void drawScreen(int W, int H, const HudState& s, float time);
+    static std::string storyText(Menu& menu, const std::string& id);
     void drawStory(int W, int H, Menu& menu, const std::string& title, const std::string& body,
                    const std::string& speaker, float age, float remaining, bool subtitle, bool hint, bool left = false);
 #ifdef HR_PC

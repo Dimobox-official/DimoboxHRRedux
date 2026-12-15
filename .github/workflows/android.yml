@@ -27,6 +27,6 @@ jobs:
         run: bash ./gradlew --no-daemon :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: DimoboxHRRedux-beta38-arm64-debug
+          name: DimoboxHRRedux-beta39-arm64-debug
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error

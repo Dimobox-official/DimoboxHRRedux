@@ -17,7 +17,9 @@
 
 static uint32_t rd32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
-bool decodeFsbVorbis(const std::vector<uint8_t>& b, const std::string& want, Pcm& out, const std::function<void(size_t)>& progress) {
+bool decodeFsbVorbis(const std::vector<uint8_t>& b, const std::string& want, Pcm& out,
+                     const std::function<void(size_t)>& progress, const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return false;
     if (b.size() < 0x40 || memcmp(b.data(), "FSB5", 4) != 0) return false;
     const uint8_t* d = b.data();
     uint32_t ver = rd32(d + 4), cnt = rd32(d + 8), sh = rd32(d + 12), nts = rd32(d + 16), ds = rd32(d + 20), codec = rd32(d + 24);
@@ -96,6 +98,7 @@ bool decodeFsbVorbis(const std::vector<uint8_t>& b, const std::string& want, Pcm
     const uint8_t* p = d + base + s.off;
     const uint8_t* pe = d + base + end;
     while (p + 2 <= pe) {
+        if (cancel && cancel->load()) return false;
         uint16_t len; memcpy(&len, p, 2);
         if (!len || p + 2 + len > pe) break;
         bool last = p + 2 + len + 2 > pe;
@@ -113,6 +116,7 @@ bool decodeFsbVorbis(const std::vector<uint8_t>& b, const std::string& want, Pcm
     LOGI("music: %s — декодирую (setup %08x, %d Гц, %d кан.)", want.c_str(), s.crc, s.rate, s.ch);
     std::vector<short> buf(4096 * std::max(1, s.ch));
     for (;;) {
+        if (cancel && cancel->load()) break;
         int fr = stb_vorbis_get_samples_short_interleaved(vb, s.ch, buf.data(), (int)buf.size());
         if (fr <= 0) break;
         if (fold > 1) {
@@ -132,11 +136,13 @@ bool decodeFsbVorbis(const std::vector<uint8_t>& b, const std::string& want, Pcm
             if (n) memcpy(&out.s[done], buf.data(), n * 2);
             done += n;
         }
-        if (progress) progress(done / och);
+        if (progress && s.len) progress(done / och);
         if (s.len && done >= out.s.size()) break;
     }
     stb_vorbis_close(vb);
-    out.s.resize(done);
+    if (cancel && cancel->load()) return false;
+    if (!cancel || !s.len) out.s.resize(done);
+    if (!done) return false;
     int pk = 0; double rms = 0;
     for (size_t i = 0; i < out.s.size(); i += 97) { int x = abs((int)out.s[i]); pk = std::max(pk, x); rms += (double)x * x; }
     rms = sqrt(rms / std::max<size_t>(1, out.s.size() / 97));

@@ -159,13 +159,17 @@ void main(){
 struct Touch { int id = -1; float x0 = 0, y0 = 0, x = 0, y = 0; };
 
 #include "terminal_surface.h"
+#include "survival.inc"
 struct App {
+    Survival survival;
     android_app* app = nullptr;
     EGLDisplay dpy = EGL_NO_DISPLAY; EGLSurface surf = EGL_NO_SURFACE; EGLContext ctx = EGL_NO_CONTEXT;
     int W = 0, H = 0;
     Archives A; bool archivesOk = false;
     Scripts S; bool scriptsOk = false;
     Game game; bool gameOk = false;
+    float rainExposure = 0.f;
+    bool rainSampled = false;
     Hud hud; float time = 0;
     Mixer mixer; bool mixerOk = false;
     Menu menu;
@@ -184,11 +188,17 @@ struct App {
     int upgradeSel = 0;
     std::string upgradeNotice;
     float upgradeNoticeUntil = 0;
-    struct StoryLine { std::string text, title, description, speaker, voice; int subtitleEnt = -1; bool hint = false; };
+    struct StoryLine { std::string text, title, description, speaker, voice; int source = -1, subtitleEnt = -1; bool hint = false; };
     std::deque<StoryLine> storyQueue;
     StoryLine story;
+    struct Objective { std::string title; Ent::ObjectiveStatus status = Ent::None; int source = -1; };
+    std::map<std::string, Objective> objectives;
+    Objective objective;
+    float objectiveRemaining = 0;
     float storyAge = 0.f, storyRemaining = 0.f;
     int storyVoiceId = 0;
+    bool storyVoiceHeld = false;
+    float checkedLookVoice = -1.f;
     float renderScale = 0.7f;            // доля разрешения для 3D (Настройка -> Графика)
     bool fboFail = false;
     GLuint depthProg[2]={}, depthVao=0, depthTex=0, depthOut=0, depthFbo=0;
@@ -214,6 +224,9 @@ struct App {
     int fireId = -1;
     std::unique_ptr<Level> level;
     std::vector<std::string> levels; int levelIdx = 0;
+    hr::ProgressStore saves;
+    bool campaignPlaying=false;
+    float saveTime=0;
     GLuint uiProg = 0, uiVao = 0, uiVbo = 0; GLint uRect, uScreen, uColor, uShape;
     float cam[3] = {0, 0, 0}, yaw = 0, pitch = 0;
     bool fast = false, fly = false, jumpReq = false;
@@ -239,6 +252,55 @@ struct App {
     float scaleClock = 0, scaleLimit = 0; int scaleFrames = 0, scaleTarget = 0;
 };
 
+// script_objective_add/change: при Briefing=true обновление следует за окончанием реплики.
+static void commitObjective(App& a, int source) {
+    const Ent& e = a.world.ents[source];
+    if (e.objectiveId.empty() || e.objectiveStatus == Ent::None) return;
+    auto& task = a.objectives[e.objectiveId];
+    if (task.source != source) return; // более новая стадия уже запущена для этого же ID
+    task.status = e.objectiveStatus;
+    if (!Hud::storyText(a.menu,e.storyTitle).empty()) task.title = e.storyTitle;
+    else if (e.storyKind == 3) task.title.clear();
+    LOGI("objective: id=%s status=%d title=%s source=#%d time=%.2f", e.objectiveId.c_str(), (int)task.status,
+         task.title.empty() ? "(missing)" : task.title.c_str(), source, a.world.time);
+    if (task.title.empty()) return;
+    a.objective = task;
+    a.objectiveRemaining = 5.f;
+}
+
+static void finishStory(App& a) {
+    const int source = a.story.source;
+    if (source < 0 || source >= (int)a.world.ents.size()) return;
+    const Ent& e = a.world.ents[source];
+    if (a.story.subtitleEnt >= 0) a.world.fire(source,"OnSubtitleEnd");
+    else if (e.storyKind == 2) a.world.fire(source,"OnBriefingEnd");
+    else if (e.storyKind >= 3) commitObjective(a,source);
+}
+
+static void saveCampaign(App& a) {
+    if(!a.gameOk || !a.campaignPlaying || a.saves.base.empty()) return;
+    auto& p=a.menu.campaign;
+    p.xp=int(a.game.xp);
+    for(int i=0;i<3;i++) p.tier[i]=a.game.upgradeLevel[i];
+    if(!a.saves.save(p)) LOGI("campaign: save failed");
+    a.saveTime=a.time;
+}
+
+static void openCampaign(App& a) {
+    a.campaignPlaying=false;
+    a.saves={};
+    const char* directory=a.app->activity->internalDataPath;
+    if(getenv("HR_SMOKE") || !directory || !a.saves.open(directory)) return;
+    const auto& p=a.saves.last;
+    for(int i=0;i<3;i++) for(int n=0;n<p.tier[i];n++) {
+        a.game.xp=float(a.game.upgradeCost(i));
+        if(!a.game.purchaseUpgrade(i)) break;
+    }
+    a.game.xp=float(p.xp); a.game.armor=0;
+    a.menu.campaign=p;
+    LOGI("campaign: restored generation=%u chapter=%d xp=%d tiers=%d/%d/%d",a.saves.generation,p.chapter,p.xp,p.tier[0],p.tier[1],p.tier[2]);
+}
+
 static float btnSize(App& a) { return a.H * 0.13f; }
 static bool upgradeMachine(const App& a, int ent) {
     if (ent < 0 || ent >= (int)a.world.ents.size()) return false;
@@ -262,6 +324,10 @@ static void openTerminal(App& a) {
     a.terminal.openedAt=a.time;
     a.terminal.mapped=false; a.terminal.lastSelection=0; a.terminal.selectionAt=a.time;
     a.game.terminalAction=0;
+    a.game.prepareTerminalAudio(a.menu.flags.lang);
+    if (a.storyVoiceId) a.mixer.holdVoice(a.storyVoiceId,true);
+    a.storyVoiceHeld = true;
+    a.game.terminalCue(Game::TerminalCue::Enter);
     LOGI("terminal: open, xp=%.0f tiers=%d/%d/%d",a.game.xp,a.game.upgradeLevel[0],a.game.upgradeLevel[1],a.game.upgradeLevel[2]);
 }
 static void useInteract(App& a) {
@@ -274,7 +340,12 @@ static void buyUpgrade(App& a, int index) {
     const bool en = a.menu.flags.lang == 1;
     const bool first = !a.game.slotThreeAvailable();
     a.terminal.clickedAt=a.time; a.game.terminalAction=1;
+    if (a.terminal.lastSelection!=index) {
+        a.terminal.lastSelection=index;
+        a.terminal.selectionAt=a.time;
+    }
     if (a.game.purchaseUpgrade(index)) {
+        saveCampaign(a);
         a.game.terminalAction=4;
         if (first) a.upgradeNotice = en ? "Upgrade installed. Slot 3 unlocked" : "Улучшение установлено. Слот 3 открыт";
         else a.upgradeNotice = en ? "Upgrade installed" : "Улучшение установлено";
@@ -283,6 +354,7 @@ static void buyUpgrade(App& a, int index) {
     else a.upgradeNotice = std::string(en ? "Need another " : "Не хватает ") +
         std::to_string((int)ceilf(a.game.upgradeCost(index) - a.game.xp)) + " XP";
     if (a.game.terminalAction!=4) a.game.terminalAction=2;
+    a.game.terminalCue(a.game.terminalAction==4 ? Game::TerminalCue::Accepted : Game::TerminalCue::Denied);
     a.upgradeNoticeUntil = a.time + 2.2f;
 }
 // кнопки: 0 — следующий уровень (слева вверху), 1 — прыжок, 2 — ходьба/полёт, 3 — бег (справа)
@@ -598,7 +670,9 @@ struct PropLoader {
         static const char* EV[] = {"OnUse", "OnBreak", "OnExplode", "OnDamage", "OnActivate", "OnDeactivate", "OnEnter", "OnLeave",
                                    "OnPathCompleted", "OnPathStarted", "OnDestroy", "OnCounterHit", "OnRatioKilled", "OnChildrenDeath",
                                    "OnChildrenSpawn", "OnPickup", "OnCollect", "OnLevelStarted", "OnFirstContact", "OnAppear", "OnNKilled",
-                                   "OnStartBurning", "OnButtonDisable", "OnButtonEnable", "OnMessageShown", "OnSubtitleEnd",
+                                   "OnStartBurning", "OnButtonDisable", "OnButtonEnable", "OnMessageShown", "OnSubtitleEnd", "OnOpen", "OnClose",
+                                   "OnBriefingEnd", "OnDissappear", "OnDetonation",
+                                   "OnWaveCompleted",
                                    "OnLiftStage0", "OnLiftStage1", "OnLiftArrive0", "OnLiftArrive1", "ForceGoDown", "ForceGoUp"};
         for (const char* k : EV) {
             SqVal arr = F(e, ext, k);
@@ -892,10 +966,23 @@ struct PropLoader {
         e.get("Orientation").quat(q);
         SqVal sc = e.get("Scale");
         if (!sc.vec3(s) && sc.valid()) s[0] = s[1] = s[2] = sc.num(1);
+        std::string ext0 = lower(e.get("Extend").str());
+        // У этих корневых объектов Orientation задаёт обратный поворот
+        // относительно осей RHM. Направление сверено с рамами, стойками
+        // и нормалями фасадов. У составных объектов сохраняем локальные оси.
+        const bool pane = pent < 0 && (ext0 == "tk_glass_univ_des_01_b" ||
+            ext0 == "hospital_doors_glass_des_01_a" || ext0 == "ms_factory_window_02");
+        const bool fence = pent < 0 && ext0 == "fence_net_01_a" && !e.get("Objects").isArray() &&
+                     !ctrlNames.count(lower(e.get("ObjectName").str()));
+        const bool wallSign = pent < 0 && (ext0.rfind("sign_05_a_", 0) == 0 ||
+            ext0.rfind("sign_04_a_", 0) == 0 || ext0.rfind("sign_04_b_", 0) == 0 ||
+            ext0 == "sign_01_a" || ext0 == "sign_01_b");
+        if (pane || fence || wallSign || (pent < 0 && ext0 == "bench_01_a")) {
+            q[1] = -q[1]; q[2] = -q[2]; q[3] = -q[3];
+        }
         float local[16], world[16];
         trs(p, q, s, local); mul4(parent, local, world);
         World& W = a.world;
-        std::string ext0 = lower(e.get("Extend").str());
         const Tpl* tp0 = ext0.empty() ? nullptr : &tpl(ext0, 0);
         std::string chain0 = tp0 ? tp0->chain : "";
         auto has = [&](const char* k) { return chain0.find(k) != std::string::npos; };
@@ -903,6 +990,7 @@ struct PropLoader {
         memcpy(E.m0, world, 64); memcpy(E.m, world, 64);
         { SqVal aa = F(e, ext0, "AutoActivate"); E.active = aa.valid() ? aa.boolean(false) : false; }
         // Story objects from original level scripts: localization keys are resolved by Menu per level.
+        if (has("hintcheckpoint")) E.hintId = (int)F(e, ext0, "HintId").num(-1);
         if (has("script_player_message") || has("script_briefing") || has("script_objective_add") || has("script_objective_change") || has("script_lookat_message") || has("script_subtitle") || has("script_short_message")) {
             E.story = true;
             E.storyLook = has("script_lookat_message");
@@ -920,10 +1008,16 @@ struct PropLoader {
                 if (E.storyHint && E.storyPortrait != "prof") E.storyPortrait = "mech";
                 else if (E.storyPortrait.empty()) E.storyPortrait = "cln";
             }
-            if (E.storyKind >= 3 && !F(e, ext0, "Briefing").boolean(E.storyKind == 3)) E.storyPortrait.clear();
+            if (E.storyKind >= 3) {
+                E.objectiveId = F(e, ext0, "ObjectiveID").str();
+                E.storyBriefing = F(e, ext0, "Briefing").boolean(E.storyKind == 3);
+                const auto status = lower(F(e, ext0, "ObjectiveStatus").str(E.storyKind == 3 ? "Available" : "Completed"));
+                E.objectiveStatus = status == "available" ? Ent::Available : status == "completed" ? Ent::Completed :
+                                    status == "failed" ? Ent::Failed : Ent::None;
+                if (!E.storyBriefing) E.storyPortrait.clear();
+            }
             E.storyVoice = F(e, ext0, "VoiceOver").str();
             E.storyOnce = F(e, ext0, "MessageOnce").boolean(F(e, ext0, "ActivateOnlyOnce").boolean(true));
-            E.hintId = (int)F(e, ext0, "HintId").num(-1);
         }
         if (has("animpath")) {
             E.kind = Ent::Animpath;
@@ -934,6 +1028,14 @@ struct PropLoader {
             E.loop = F(e, ext0, "Loop").boolean(false);
             SqVal vs = F(e, ext0, "Verts");
             int n = vs.isArray() ? vs.size() : 0;
+            // Лифты hospital: UseVertsT включён, но T=-1 у всех ключей.
+            // В этом случае работает Duration. У tower встречаются валидные T > 1.
+            float previousT = 0.f;
+            for (int i = 0; useT && i < n; ++i) {
+                float t = vs.at(i).get("T").num(-1);
+                if (!std::isfinite(t) || t < previousT || (i == n - 1 && t <= 0)) useT = false;
+                previousT = t;
+            }
             for (int i = 0; i < n; i++) {
                 SqVal v = vs.at(i);
                 float pp[3] = {0, 0, 0}, qq[4] = {1, 0, 0, 0};
@@ -976,6 +1078,10 @@ struct PropLoader {
             E.tmax[0] = E.tmax[1] = rr * std::max(1.f, sx);
             E.height = F(e, ext0, "Height").num(3);
             E.once = F(e, ext0, "OneShot").boolean(false);
+            if (has("trigger_lift_dirty_hack")) {
+                E.liftFrom=lower(F(e,ext0,"LiftFrom").str());
+                E.liftTo=lower(F(e,ext0,"LiftTo").str());
+            }
             if (!e.get("AutoActivate").valid() && !(tp0 && tp0->root.get("AutoActivate").valid())) E.active = true;
         } else if (has("spawnpoint")) {
             E.kind = Ent::Spawn;
@@ -1035,7 +1141,7 @@ struct PropLoader {
             std::string g = lower(F(e, ext0, "GeometryName").str());
             size_t sl = g.find_last_of("/\\"); if (sl != std::string::npos) g = g.substr(sl + 1);
             float gw = 0, gh = 0;
-            if (sscanf(g.c_str(), "%fx%f", &gw, &gh) == 2 && gw > 0 && gh > 0) {
+            if (sscanf(g.c_str(), "%fx%f", &gw, &gh) == 2 && gw >= 1 && gh >= 1 && gw<=32 && gh<=32) {
                 E.aix = F(e, ext0, "Name").str();
                 E.aixW = gw;
                 E.aixH = gh;
@@ -1049,7 +1155,9 @@ struct PropLoader {
                     if (layer.base == activateTpl) break;
                     activateTpl = layer.base;
                 }
-                E.active = powered.boolean(true);
+                // Idle damage overlays have no AutoActivate field in the source.
+                const bool noise=E.name.find("noise")!=std::string::npos || lower(E.aix).find("noise")!=std::string::npos;
+                E.active = powered.boolean(!noise);
                 E.adFallback = has("raklam") || has("reklam") || has("_adv") || has("banner");
             }
         }
@@ -1072,6 +1180,26 @@ struct PropLoader {
         if (depth < 0 && pent < 0 && e.get("Name").str() == "level") E.name = "level";
         events(e, ext0, E);
         int self = W.add(E);
+        if (ext0.rfind("survival_",0)==0 || ext0=="script_survival_controller") a.survival.record(self,ext0,e);
+        if (ext0=="survival_item_hp" || ext0=="survival_item_energy") {
+            const bool energy=ext0=="survival_item_energy";
+            const auto item=F(e,ext0,"ItemTemplate").str(energy ? "energy_large" : "hp_large");
+            PickupInfo pi{};
+            if (pickup(item,world,false,pi)) {
+                pi.ent=self;
+                pi.name="survival/"+pi.name; // Game::drop не должен переносить точку арены в пул трофеев
+                a.survival.items.push_back({int(pickups.size()),energy});
+                pickups.push_back(pi); ++placed;
+            } else ++failed;
+            return;
+        }
+        if (E.storyLook) {
+            W.lookHints.push_back({self,
+                F(e, ext0, "MinDistance").num(1.5f), F(e, ext0, "MaxDistance").num(10.f),
+                cosf(F(e, ext0, "Angle").num(35.f) * .01745329252f), F(e, ext0, "Radius").num(.5f),
+                F(e, ext0, "UseHorizontalAngleOnly").boolean(false), F(e, ext0, "UsePhysicsTrace").boolean(true),
+                F(e, ext0, "PositionFromParent").boolean(false), F(e, ext0, "IgnoreMaxDistanceWhenActive").boolean(false)});
+        }
 
         if (!startArea.empty() && e.get("ObjectName").str() == startArea && e.get("FogDensity").valid()) {
             areaFound = true;
@@ -1103,10 +1231,24 @@ struct PropLoader {
             si.yaw = atan2f(world[1], world[0]);
             si.chain = tpl(spawnT, 0).chain;
             if (si.chain.empty()) si.chain = lower(spawnT);
+            const SqVal tags = tpl(spawnT, 0).root.get("Tags");
+            if (tags.isArray()) for (int k = 0; k < tags.size(); ++k)
+                if (tags.at(k).str() == "winda") W.ents[self].liftAgent = true;
             {   // AIGoal.Template (уровень или шаблон точки) -> строки скомпилированного templates/ai/<имя>.ai
                 std::string g = lower(e.get("AIGoal").get("Template").str());
                 if (g.empty() && tp0) g = lower(tp0->root.get("AIGoal").get("Template").str());
-                if (!g.empty()) si.plan = aiPlan(g);
+                if (lower(spawnT) == "low3b_profesor") {
+                    // Bound function arguments are absent from the literals in the .ai bytecode.
+                    const SqVal goal = e.get("AIGoal");
+                    si.escape = SpawnInfo::Disabled;
+                    if (W.ents[self].spawnCount > 0) {
+                        if (g == "profesor_new") {
+                            si.escape = SpawnInfo::Run;
+                            si.escapePath = lower(goal.get("APath").str());
+                        } else if (g == "profesor_anim" && lower(goal.get("AnimationName").str()) == "low3b_scene1")
+                            si.escape = SpawnInfo::Scene;
+                    }
+                } else if (!g.empty()) si.plan = aiPlan(g);
             }
             spawns.push_back(si);
         }
@@ -1178,6 +1320,15 @@ struct PropLoader {
                 pi.vehicle = t.chain.find("hovers") != std::string::npos;
                 pi.alarm = F(e, ext, "AlarmTurnOnChance").num(0);
                 blastInfo(e, ext, pi);
+                if (t.chain.find("emp_barrel") != std::string::npos) {
+                    pi.emp = true;
+                    pi.empRadius = F(e, ext, "ExplosionRangeHorizontal").num(30.f);
+                    pi.empHeight = F(e, ext, "ExplosionRangeVertical").num(10.f);
+                    pi.empSpeed = F(e, ext, "WaveSpeed").num(50.f);
+                    pi.freezeMin = F(e, ext, "FreezeTimeMin").num(5.f);
+                    pi.freezeMax = F(e, ext, "FreezeTimeMax").num(6.5f);
+                    pi.killLevi = F(e, ext, "KillLevi").boolean(false);
+                }
                 if (!pi.pinned) a.level->setMergeable(pi.inst);
                 if (pi.inst >= 0) {
                     pi.explosive = expl;
@@ -1252,7 +1403,29 @@ struct PropLoader {
                 if (!W.ents[pp].name.empty() && ctrlNames.count(W.ents[pp].name) && W.ents[pp].kind != Ent::Lift) ctrl = true;
             bool ref = !me.name.empty() && refNames.count(me.name);
             bool vis = F(e, ext, "Visible").boolean(true);
-            if (ctrl || ref || me.kind == Ent::Barrier || me.kind == Ent::Button || me.isCable() || !vis) {
+            // mid3/oio: соседние записи стекла b_001 и b_002 различаются
+            // на 0.7 мм. Сохраняем обе записи для поиска по имени, но не
+            // накладываем второй слой полупрозрачности и коллизию.
+            if (pane && !localMesh.valid() && me.kind == Ent::Barrier && !ref && !ctrl &&
+                vis && me.active && me.ev.empty() && !me.script) {
+                for (int i = self - 1; i >= 0; --i) {
+                    const Ent& other = W.ents[i];
+                    if (other.ext != ext || other.parent >= 0 || other.inst < 0 || other.kind != Ent::Barrier ||
+                        !other.visible || !other.active || !other.ev.empty() || other.script ||
+                        ctrlNames.count(other.name) || refNames.count(other.name)) continue;
+                    float d2 = 0.f;
+                    for (int j = 12; j <= 14; ++j) { float d = world[j] - other.m0[j]; d2 += d*d; }
+                    if (d2 >= 1e-6f || memcmp(world, other.m0, 12 * sizeof(float)) != 0 ||
+                        a.A.resolveMesh(mesh) != a.level->instPath(other.inst)) continue;
+                    me.inst = other.inst;
+                    me.mesh = true;
+                    LOGI("world: shared pane %s / %s, instance %d", other.name.c_str(), me.name.c_str(), me.inst);
+                    break;
+                }
+            }
+            if (pane && me.mesh && me.inst >= 0) {
+                placed++;
+            } else if (ctrl || ref || me.kind == Ent::Barrier || me.kind == Ent::Button || me.isCable() || !vis) {
                 // отдельный экземпляр: может пропасть или двигаться; движущиеся и силовые поля сталкиваются коробкой
                 int id = a.level->addPropInstance(a.A, mesh, world, !ctrl, !vis);   // барьеры — своими треугольниками (коробка по габаритам ворот tk_gate_03 — 36 м невидимой стены)
                 if (id >= 0) { W.ents[self].inst = id; if (ctrl) W.ents[self].box = -2; W.ents[self].visible = vis; placed++; W.ents[self].mesh = true; } else failed++;
@@ -1266,13 +1439,53 @@ struct PropLoader {
             }
         }
         instanceChildren(e, ext, world, depth, self);
+        if (chain0.find("|door|") != std::string::npos) {
+            World::Door d;
+            d.owner = self;
+            d.controller = W.find(self, ".controller");
+            d.area = W.find(self, ".door_trigger");
+            d.duration = F(e, ext, "OperateDuration").num(1.5f);
+            auto linked = [&](const std::string& field) {
+                std::string path = lower(F(e, ext, field.c_str()).str());
+                return path.empty() ? -1 : W.find(self, "." + path);
+            };
+            d.occluder = linked("Occluder");
+            for (int k = 0; k < 2; ++k) {
+                auto slot = std::to_string(k+1);
+                d.openPath[k] = linked("AnimpathOpen"+slot);
+                d.closePath[k] = linked("AnimpathClose"+slot);
+                d.button[k] = linked("Button"+slot);
+            }
+            if (d.controller >= 0 && d.openPath[0] >= 0 && d.closePath[0] >= 0) W.doors.push_back(d);
+        }
     }
-    void file(const std::string& path) {
+    SqVal pendingLayer;
+    int layerCursor=0, layerRoot=-1;
+    bool layerStep(const std::string& path) {
+        if(!pendingLayer.isArray()) {
+            layerCursor=0; layerRoot=-1;
+            file(path,true);
+        }
+        if(!pendingLayer.isArray()) return true;
+        const float identity[16]={1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        const auto limit=std::chrono::steady_clock::now()+std::chrono::milliseconds(14);
+        const int n=pendingLayer.size();
+        while(layerCursor<n) {
+            entity(pendingLayer.at(layerCursor++),identity,0,layerRoot);
+            if(layerCursor<n && std::chrono::steady_clock::now()>=limit) return false;
+        }
+        pendingLayer=SqVal();
+        return true;
+    }
+    void file(const std::string& path,bool defer=false) {
         std::vector<uint8_t> d;
         if (!a.A.read(path, d)) return;
         SqVal r = a.S.runData(std::string(d.begin(), d.end()), path);
         float I[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-        if (r.isArray()) children(r, I, -1, -1);
+        if (r.isArray()) {
+            if(defer) pendingLayer=r;
+            else children(r, I, -1, -1);
+        }
         else if (r.isTable()) {
             if (startArea.empty()) startArea = r.get("DefaultAreaModifier").str();
             {   // MusicData.combat[].name — боевые треки уровня
@@ -1290,15 +1503,17 @@ struct PropLoader {
                 events(r, "", E);
                 root = a.world.add(E);
             }
-            children(r.get("Objects"), I, -1, root);
+            if(defer) { pendingLayer=r.get("Objects"); layerRoot=root; }
+            else children(r.get("Objects"), I, -1, root);
         }
     }
 };
 
 // расстановка объектов по шагам (sub): 0 — шаблоны, 1 — ссылки и level.nut, дальше по слою за шаг, в конце — итоги.
 // true — готово. Между шагами main.cpp рисует кадр ролика загрузки
+static std::unique_ptr<PropLoader> pendingProps;
 static bool placePropsStep(App& a, const std::string& rhm, int& sub) {
-    static std::unique_ptr<PropLoader> LP;
+    auto& LP=pendingProps;
     static std::vector<std::string> layers;
     static std::string dir, lp;
     static std::chrono::steady_clock::time_point t0;
@@ -1311,6 +1526,7 @@ static bool placePropsStep(App& a, const std::string& rhm, int& sub) {
         lp = "data/scripts/gameplay/levels/" + dir + "/";
         layers = a.A.list(lp.c_str(), ".layer");
         a.world.clear();
+        a.survival = {};
         sub = 1; return false;
     }
     PropLoader& L = *LP;
@@ -1322,9 +1538,23 @@ static bool placePropsStep(App& a, const std::string& rhm, int& sub) {
         L.file(lp + "level.nut");
         sub = 2; return false;
     }
-    if (sub - 2 < (int)layers.size()) { L.file(layers[sub - 2]); sub++; return false; }
+    if (sub - 2 < (int)layers.size()) { if(L.layerStep(layers[sub - 2])) ++sub; return false; }
     if (L.fogFound) a.level->setFog(L.fogColor, L.fogDensity, std::min(L.fogMax, 0.9f));
-    if (L.areaFound) a.level->setArea(L.area);
+    if (L.areaFound) {
+        if (dir.find("_surv")!=std::string::npos) {
+            // A small diffuse fill in the halls keeps silhouettes readable between local lights.
+            const float floor=dir=="dlc0_hall_surv"?.145f:dir=="dlc1_factory_inside_surv"?.125f:.105f;
+            auto& light=L.area;
+            const float gain=std::max(0.f,floor-(light.ambient[0]+light.ambient[1]+light.ambient[2])/3.f);
+            for(int k=0;k<3;k++) {
+                light.ambient[k]+=gain;
+                light.sun[k]*=dir=="dlc1_factory_inside_surv"?.65f:.86f;
+            }
+            light.gamma=std::min(1.02f,light.gamma);
+            light.glowStr=std::min(1.25f,light.glowStr);
+        }
+        a.level->setArea(L.area);
+    }
     {   // дождь: RainEnabled в зонах уровня (low3, low3b, low4, level11...), высота RainBoxMaxZ, fx_rain_cylinder_light — реже
         bool on = false; float top = 1e9f, k = 1;
         std::vector<uint8_t> rd;
@@ -1338,6 +1568,7 @@ static bool placePropsStep(App& a, const std::string& rhm, int& sub) {
         {   char pv[8] = {0}; if (__system_property_get("debug.hr.rain", pv) > 0 && pv[0] == '1') on = true; }   // отладка: дождь на любом уровне
         if (top > 1e8f) top = 60.f;
         a.game.setRain(on, top, k);
+        a.rainExposure=0; a.rainSampled=false;
         LOGI("rain: %s, верх %.1f, плотность %.2f", on ? "да" : "нет", top, k);
     }
     LOGI("lights %s: точечных %d, прожекторов %d (вниз %d), трубок %d, трубок-прожекторов %d; зона %s, фон %.2f %.2f %.2f, солнце %.2f %.2f %.2f",
@@ -1384,7 +1615,11 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
         size_t le = ls == std::string::npos ? std::string::npos : p.find('/', ls);
         if (a.menuOk && ls != std::string::npos && le != std::string::npos) a.menu.loadLevelText(p.substr(ls, le - ls));
         if (a.hud.ok() && a.menuOk) a.hud.loadXray(a.A, a.menu.flags.lang);
-        if (!a.level->begin(a.A, p)) { LOGI("level failed: %s", a.level->error.c_str()); return true; }
+        if (!a.level->begin(a.A, p)) {
+            LOGI("level failed: %s", a.level->error.c_str());
+            a.level->destroy(); a.level.reset();
+            return true;
+        }
         return false;
     }
     if (a.levels.empty()) return true;
@@ -1423,9 +1658,14 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
         a.game.startMusic(a.A, a.combatMusic, a.ambientMusic, a.combatAfter);
         a.game.setPhysics(a.physObjs, *a.level);
         a.game.setSkinProps(a.A, a.skinProps, *a.level);
+        a.game.prepareTerminalAudio(a.menu.flags.lang);
         a.game.initProjMeshes(a.A, *a.level);
         a.game.attachWorld(&a.world, a.level.get());
         a.world.start();
+        if (a.scriptsOk) a.survival.begin(a.A,a.S,hr::chapterId(p),a.menu.flags.noEnemies);
+        int chapter=hr::chapterIndex(hr::chapterId(p));
+        a.campaignPlaying=chapter<hr::chapterCount;
+        if(a.campaignPlaying) { a.menu.campaign.chapter=chapter; saveCampaign(a); }
     }
 #ifdef HR_PC
     if (!getenv("HR_NO_SCENE_LOG")) exportSceneAudit(a, p);
@@ -1488,7 +1728,7 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
     }
     memcpy(a.cam, a.level->spawn, 12);
     a.yaw = 0; a.pitch = 0;
-    float sp[3], sy = 0;
+    float sp[3]{}, sy = 0;
     if (levelStart(a, p, sp, sy)) {
         memcpy(a.player.pos, sp, 12); a.yaw = sy;
         // опускаем на пол под точкой старта
@@ -1497,8 +1737,51 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
     } else {
         memcpy(a.player.pos, a.level->spawn, 12);
         a.player.pos[2] -= 2.f;
+        memcpy(sp,a.player.pos,sizeof sp);
+    }
+    if(p.find("_surv/")!=std::string::npos) {
+        // Check a level footprint and headroom. The factory marker is over a break in the floor.
+        auto& c=a.level->col;
+        auto clear=[&](float x,float y,float& z){
+            float up;
+            if(!c.groundBelow(x,y,sp[2]+.8f,sp[2]-1.7f,z,up) || up<.7f) return false;
+            for(int j=0;j<4;j++) {
+                float height,nz;
+                if(!c.groundBelow(x+.42f*cosf(1.5707963f*j),y+.42f*sinf(1.5707963f*j),
+                        z+.2f,z-.2f,height,nz) || nz<.68f) return false;
+            }
+            for(float h:{.4f,.94f,1.53f}) {
+                float v[]={x,y,z+h},n[3];
+                if(c.pushSphere(v,.365f,n)) return false;
+            }
+            return true;
+        };
+        bool placed=false;
+        for(int ring=0;!placed && ring<=24;ring++) for(int j=0;j<(ring?24:1);j++){
+            float a0=sy+j*.2617994f;
+            float x=sp[0]+ring*.5f*cosf(a0),y=sp[1]+ring*.5f*sinf(a0),z;
+            if(!clear(x,y,z)) continue;
+            a.player.pos[0]=x; a.player.pos[1]=y; a.player.pos[2]=z+.02f;
+            placed=true; break;
+        }
+        float eye[]={a.player.pos[0],a.player.pos[1],a.player.pos[2]+Player::eye};
+        auto view=[&](float angle){
+            float dir[]={cosf(angle),sinf(angle),0}, t=18.f;
+            return c.raycast(eye,dir,18.f,t)?t:18.f;
+        };
+        if(view(sy)<5.f || p.find("factory_inside_surv/")!=std::string::npos){
+            float best=-1;
+            for(int j=0;j<24;j++) {
+                float angle=-sy+j*.2617994f;
+                float score=view(angle)+.35f*(view(angle-.42f)+view(angle+.42f))+.2f*cosf(angle+sy);
+                if(score>best) { best=score; a.yaw=angle; }
+            }
+        }
+        LOGI("survival: floor=%d spawn=%.2f %.2f %.2f heading=%.1f",int(placed),
+             a.player.pos[0],a.player.pos[1],a.player.pos[2],a.yaw*57.29578f);
     }
     a.player.vel[0] = a.player.vel[1] = a.player.vel[2] = 0;
+    a.player.onGround=false;
     a.fly = false;
 #ifdef HR_PC
     if (const char* sp = getenv("HR_SPAWNREFS")) {   // отладка: точки появления врага (подстрока шаблона) и кто их включает
@@ -1590,7 +1873,19 @@ static void beginLoad(App& a, bool intro);
 #ifdef HR_PC
 void platformMessage(const char* title, const char* text);   // platform_win.cpp, UTF-8
 #endif
-static void startLevel(App& a) { int s = 0, sub = 0; while (!startLevelStep(a, s, sub)) {} }
+static void resetStory(App& a) {
+    if (a.storyVoiceId) a.mixer.stopVoice(a.storyVoiceId,0.f);
+    a.storyVoiceId = 0;
+    a.storyVoiceHeld = false;
+    a.checkedLookVoice = -1.f;
+    a.story = {};
+    a.storyQueue.clear();
+    a.storyRemaining = 0.f;
+    a.objectives.clear();
+    a.objective = {};
+    a.objectiveRemaining = 0;
+}
+static void startLevel(App& a) { resetStory(a); int s = 0, sub = 0; while (!startLevelStep(a, s, sub)) {} }
 
 #ifndef HR_PC
 // The provider can return content:// URIs that have no usable file-system path.
@@ -1683,6 +1978,9 @@ static bool initGL(App& a) {
             // только основная геометрия: data/levels/<уровень>/<файл>.rhm
             if (std::count(p.begin(), p.end(), '/') == 3 && a.A.has(p.substr(0, p.size() - 4) + ".metabin")) a.levels.push_back(p);
         }
+        std::stable_sort(a.levels.begin(),a.levels.end(),[](const std::string& l,const std::string& r){
+            return hr::chapterIndex(hr::chapterId(l))<hr::chapterIndex(hr::chapterId(r));
+        });
         for (auto& l : a.levels) LOGI("level: %s", l.c_str());
 #ifndef HR_PC
         if (a.levels.empty()) { a.startupError=3; return false; }
@@ -1690,7 +1988,10 @@ static bool initGL(App& a) {
     }
     if (!a.scriptsOk) a.scriptsOk = a.S.init();
     if (!a.mixerOk && !getenv("HR_SMOKE")) a.mixerOk = a.mixer.start();
-    if (a.archivesOk && !a.gameOk) a.gameOk = a.game.init(a.A, a.mixerOk ? &a.mixer : nullptr, a.scriptsOk ? &a.S : nullptr);
+    if (a.archivesOk && !a.gameOk) {
+        a.gameOk = a.game.init(a.A, a.mixerOk ? &a.mixer : nullptr, a.scriptsOk ? &a.S : nullptr);
+        if(a.gameOk) openCampaign(a);
+    }
     if (a.archivesOk && !a.hud.ok()) a.hud.init(a.A);
     if (a.archivesOk && a.hud.ok()) a.hud.loadXray(a.A, a.menu.flags.lang);
     if (a.archivesOk && !a.screens.ok()) a.screens.init(a.A, a.menu.flags.lang);
@@ -1704,11 +2005,21 @@ static bool initGL(App& a) {
 #endif
     detectDeviceProfile(a);
     if (a.menuOk && !a.world.storyCall) a.world.storyCall = [&a](const Ent& E) {
-        if (E.storyText.empty() && E.storyTitle.empty() && E.storyDesc.empty() && E.storyVoice.empty()) return;
+        const int source = int(&E - a.world.ents.data());
+        if (E.storyKind >= 3) {
+            if (E.objectiveId.empty()) return;
+            a.objectives[E.objectiveId].source = source;
+            if (!E.storyBriefing || (E.storyDesc.empty() && E.storyVoice.empty())) {
+                commitObjective(a,source);
+                return;
+            }
+        }
         App::StoryLine line{E.storyText, E.storyTitle, E.storyDesc, E.storyPortrait, E.storyVoice};
+        line.source = source;
         line.hint = E.storyHint;
-        if (E.chain.find("script_subtitle") != std::string::npos) line.subtitleEnt = (int)(&E - a.world.ents.data());
-        if (a.storyQueue.size() < 32) a.storyQueue.push_back(std::move(line));
+        if (E.chain.find("script_subtitle") != std::string::npos) line.subtitleEnt = source;
+        if (a.storyQueue.size() < 32 || E.storyKind >= 2 || line.subtitleEnt >= 0 || E.ev.count("OnMessageShown"))
+            a.storyQueue.push_back(std::move(line));
     };
 #ifdef HR_PC
     if (getenv("HR_HELP")) {   // -help: все параметры запуска и список уровней
@@ -1736,7 +2047,7 @@ static bool initGL(App& a) {
         if (!found) LOGI("+map %s: нет такого уровня", mp);
     }
 #endif
-    if (!a.inMenu || !a.menuOk) { a.inMenu = false; startLevel(a); }
+    if (!a.inMenu || !a.menuOk) { a.inMenu = false; beginLoad(a,false); }
     else if (a.introIdx == -1 && !getenv("HR_NOVID") && a.A.has("data/cs/intro_fwh.avi")) {   // интро: intro_fwh, gambitious_logo_hr, intro_hr
         a.introIdx = 0;
         a.load.beginMovie(a.A, a.mixerOk ? &a.mixer : nullptr, "data/cs/intro_fwh.avi", "intro_fwh");
@@ -1751,16 +2062,29 @@ static std::string levelDirName(const std::string& p) {   // data/levels/level2/
     return p.substr(b == std::string::npos ? 0 : b + 1, e - (b == std::string::npos ? 0 : b + 1));
 }
 // загрузка уровня с экраном загрузки: intro — ролик before_<уровень> (из меню), иначе loading_N (после смерти)
+static void releaseLevel(App& a) {
+    // No collision worker, callback or renderer may outlive its Level.
+    loadJoin();
+    pendingProps.reset();
+    a.game.attachWorld(nullptr,nullptr);
+    a.game.setLightLevel(nullptr);
+    a.world.clear();
+    a.survival = {};
+    a.world.lvl=nullptr;
+    a.world.physCall={}; a.world.spawnCall={}; a.world.wakeCall={};
+    a.world.shakeCall={}; a.world.sound={};
+    a.spawns.clear(); a.pickups.clear(); a.physObjs.clear(); a.skinProps.clear();
+    a.useEnt=-1; a.upgradeOpen=false;
+    if(a.level) { a.level->destroy(); a.level.reset(); }
+}
+
 static void beginLoad(App& a, bool intro) {
+    saveCampaign(a); a.campaignPlaying=false;
     a.motion = ViewMotion{};
     a.dashT = a.dashCd = a.fovKick = 0;
     if (a.gameOk) { a.game.stopSounds(); a.game.stopMusic(); }
-    if (a.storyVoiceId) a.mixer.stopVoice(a.storyVoiceId);
-    a.storyVoiceId = 0;
-    a.storyQueue.clear();
-    a.storyRemaining = 0.f;
-    loadJoin();
-    if (a.level) { a.level->destroy(); a.level.reset(); }
+    resetStory(a);
+    releaseLevel(a);
     std::string lvl = a.levels.empty() ? "" : levelDirName(a.levels[a.levelIdx % a.levels.size()]);
     a.load.begin(a.A, a.mixerOk ? &a.mixer : nullptr, lvl, a.menu.flags.lang, intro);
     a.loadPending = true; a.loadStage = 0; a.loadSub = 0;
@@ -1769,7 +2093,10 @@ static void beginLoad(App& a, bool intro) {
 }
 
 static void termGL(App& a) {
-    if (a.level) { a.level->destroy(); a.level.reset(); }
+    loadJoin();
+    saveCampaign(a); a.campaignPlaying=false;
+    if(a.introIdx>=0) a.introIdx=-2;
+    releaseLevel(a);
     a.load.destroy(); a.loadPending = false;
     a.mixer.stopAll();
     if (a.menuOk) { a.menu.destroy(); a.menu.~Menu(); new (&a.menu) Menu(); a.menuOk = false; }
@@ -1840,69 +2167,82 @@ static void paintTerminal(App& a,bool surface) {
         uiRect(a,panel.x+x*panel.s,panel.y+y*panel.s,w*panel.s,h*panel.s,r,green,b,.96f,0);
     };
     if (!surface) uiRect(a,0,0,(float)a.W,(float)a.H,.01f,.025f,.045f,.54f,0);
-    rect(0,0,1.48f,1,.022f,.071f,.10f);
-    rect(0,0,1.48f,.009f,.2f,.81f,1.f);
-    rect(1.03f,.85f,.41f,.12f,.09f,.21f,.27f);
-    for (int i=0; i<3; ++i) {
-        float y = panel.row(i);
-        bool sel = i == a.upgradeSel;
-        rect(.04f,y,1.4f,.153f,sel?.085f:.05f,sel?.25f:.135f,sel?.33f:.18f);
-        if (sel) {
-            const float reveal=std::min(1.f,(a.time-a.terminal.selectionAt)*5.f);
-            rect(.04f,y,.009f,.153f,1,.55f,.13f);
-            rect(.04f,y+.149f,1.4f*reveal,.004f,.04f,.97f,.96f);
+    rect(0,0,1.48f,1,.009f,.034f,.046f);
+    const int choice=a.upgradeSel;
+    const bool full=g.upgradeLevel[choice]>=Game::upgradeMax;
+    const float age=std::max(0.f,a.time-a.terminal.selectionAt);
+    const float pulse=.91f+.08f*sinf(a.time*4.8f);
+    rect(.069f,.178f,1.35f,.002f,.09f,.48f,.49f);
+    rect(.069f,.823f,1.35f,.002f,.09f,.48f,.49f);
+    rect(1.034f,.857f,.39f,.104f,.038f,.157f,.18f);
+    for(int i=0;i<3;i++) {
+        const float y=panel.row(i);
+        const bool active=i==choice;
+        if(active) {
+            rect(.126f,y+.014f,1.275f,.133f,.022f,.133f,.157f);
+            rect(.133f,y+.144f,1.248f*std::min(1.f,.08f+age*5.f),.003f,.025f,.79f,.76f);
         }
-        for (int j=0; j<Game::upgradeMax; ++j) {
-            bool bought = j < g.upgradeLevel[i];
-            rect(.51f+j*.124f,y+.062f,.113f,.031f,bought?.2f:.04f,bought?.91f:.09f,bought?.73f:.12f);
+        for(int j=0;j<Game::upgradeMax;j++){
+            const bool bought=j<g.upgradeLevel[i];
+            rect(.805f+j*.059f,y+.093f,.051f,.012f,bought?.98f:.1f,bought?.63f:.28f,bought?.15f:.31f);
         }
     }
-    Font& font = a.menu.uiFont();
-    const float matrix[16] = {2.f/a.W,0,0,0, 0,2.f/a.H,0,0, 0,0,-1,0, -1,-1,0,1};
-    for (int i=0;i<3;i++) {
-        const float y=a.H-panel.y-(panel.row(i)+.0765f)*panel.s;
-        const float x=panel.x+.11f*panel.s;
-        const float h=panel.s*(i==a.upgradeSel?.122f:.105f);
-        const std::string icon="upg_menu_icon_"+std::to_string(i);
-        a.hud.panelSprite(matrix,"upg_menu_ext_0a",x,y,.126f*panel.s,.05f,.75f,.72f,.42f,.13f*panel.s);
-        a.hud.panelSprite(matrix,icon.c_str(),x,y,h,.57f,1,1,.98f);
-    }
-    auto label = [&](const std::string& str, float x, float y, float width, float h,
-                     float r, float green, float b, int align = 0) {
-        float px = h*panel.s;
-        px *= std::min(1.f,width*panel.s/std::max(1.f,font.width(str,px)));
+    Font& font=a.menu.uiFont();
+    const float matrix[16]={2.f/a.W,0,0,0,0,2.f/a.H,0,0,0,0,-1,0,-1,-1,0,1};
+    auto sprite=[&](const std::string& id,float x,float y,float h,float opacity,float w=0.f){
+        const bool text=id.find("name_")!=std::string::npos || id.find("digit_")!=std::string::npos;
+        a.hud.panelSprite(matrix,id.c_str(),panel.x+x*panel.s,a.H-panel.y-y*panel.s,h*panel.s,
+                          text?1.f:.416f,1.f,.992f,opacity,w*panel.s);
+    };
+    auto label=[&](const std::string& str,float x,float y,float width,float h,float r,float green,float b,int align=0) {
+        float px=h*panel.s;
+        px*=std::min(1.f,width*panel.s/std::max(1.f,font.width(str,px)));
         font.draw(matrix,str,panel.x+x*panel.s,a.H-panel.y-y*panel.s,px,r,green,b,1,align);
     };
-    label(en?"UPGRADE TERMINAL":"ТЕРМИНАЛ УЛУЧШЕНИЙ",.05f,.04f,.97f,.073f,.62f,.91f,1);
-    label(std::to_string((int)g.xp)+" XP",1.4f,.035f,.38f,.079f,.34f,1,.72f,2);
-    label(std::string(en?"Installed  ":"Установлено  ")+std::to_string(g.totalUpgrades())+" / 12",
-          .055f,.129f,.52f,.047f,.72f,.81f,.86f);
-    const char* status = a.menu.flags.unlockAll ? (en?"Cheat active / All slots open":"Чит активен / Все слоты открыты") :
-        g.slotThreeAvailable() ? (en?"Slot 3 unlocked":"Слот 3 открыт") :
-        (en?"First upgrade opens slot 3":"Первое улучшение откроет слот 3");
-    label(status,1.4f,.129f,.84f,.047f,.88f,.76f,.48f,2);
-    for (int i=0; i<3; ++i) {
-        float y = panel.row(i);
-        int level = g.upgradeLevel[i];
-        bool full = level >= Game::upgradeMax;
-        bool enough = g.xp >= g.upgradeCost(i);
-        std::string title = i == 0 ? "1    CLN" : i == 1 ? "2    NRG" : (en?"3    Armor":"3    Броня");
-        label(title,.19f,y+.016f,.30f,.066f,.91f,.96f,1);
-        std::string detail = i < 2 ? std::string(en?"Modes  ":"Режимы  ")+std::to_string(g.availableModes(i))+" / 5" :
-            std::string(en?"Capacity  ":"Вместимость  ")+std::to_string((int)g.maxArmor());
-        label(detail,.19f,y+.086f,.3f,.044f,.53f,.8f,.94f);
-        std::string cost = full ? (en?"MAX":"МАКС.") : std::to_string(g.upgradeCost(i))+" XP";
-        label(cost,1.393f,y+.043f,.33f,.066f,full||enough?.38f:1,full||enough?.94f:.65f,.56f,2);
+    // Same localized atlas as upgrade_main and upgrade_menu. Render against the curved glass UVs.
+    sprite("upg_menu_frame_h",.36f,.134f,.091f,.95f,.6f);
+    sprite("upg_menu_frame_v",.078f,.46f,.556f,.93f,.106f);
+    for(int i=0;i<3;i++) {
+        const bool sel=i==choice;
+        const float cy=panel.row(i)+.077f;
+        const std::string suffix=std::to_string(i);
+        const float bright=sel?1.f:.74f;
+        sprite("upg_menu_ext_"+suffix+"a",.196f,cy,.144f,bright);
+        sprite("upg_menu_icon_"+suffix,.184f,cy,sel?.129f:.108f,sel?pulse:bright);
+        sprite("upg_menu_"+suffix,.452f,cy,.14f,bright,.368f);
+        sprite("upg_menu_ext_"+suffix,.716f,cy,.14f,bright,.16f);
+        if(a.hud.has(("upg_menu_name_"+suffix).c_str()))
+            sprite("upg_menu_name_"+suffix,.451f,cy,.082f,1.f);
+        else label(i==0?"CLN":i==1?"NRG":en?"Armor":"Броня",.45f,cy-.029f,.33f,.068f,1.f,.95f,.8f,1);
+        sprite("upg_digit_"+std::to_string(g.upgradeLevel[i]),.714f,cy,.087f,1);
+        if(sel) sprite("upg_menu_arrow",1.366f+.01f*sinf(6*a.time),cy,.061f,pulse);
+    }
+    label(en?"UPGRADES":"УЛУЧШЕНИЯ",.085f,.029f,.56f,.079f,.53f,.98f,.95f);
+    label(std::to_string((int)g.xp)+" XP",1.39f,.033f,.39f,.084f,1,.68f,.24f,2);
+    label(std::string(en?"Installed   ":"Установлено   ")+std::to_string(g.totalUpgrades())+" / 12",
+          1.39f,.116f,.64f,.047f,.49f,.78f,.8f,2);
+    for(int i=0;i<3;i++) {
+        float y=panel.row(i);
+        bool maxed=g.upgradeLevel[i]>=Game::upgradeMax;
+        bool afford=maxed || g.xp>=g.upgradeCost(i);
+        label(i==2?(en?"Armor":"Броня"):i?"NRG":"CLN",.808f,y+.026f,.222f,.05f,.64f,.92f,.91f);
+        label(maxed?(en?"MAX":"МАКС."):std::to_string(g.upgradeCost(i))+" XP",1.314f,y+.044f,.257f,.064f,
+              afford?.44f:1,afford?.96f:.65f,afford?.82f:.24f,2);
     }
     std::string hint;
-    if (a.time < a.upgradeNoticeUntil) hint = a.upgradeNotice;
-    else if (g.upgradeLevel[a.upgradeSel] >= Game::upgradeMax) hint = en?"Maximum tier reached":"Достигнут максимальный уровень";
-    else if (a.upgradeSel == 2) hint = en?"Next tier   +15 armor capacity":"Следующий уровень   +15 к запасу брони";
-    else if (!a.menu.flags.unlockAll) hint = en?"Next tier   +1 mode":"Следующий уровень   +1 режим";
-    else hint = en?"All modes open. Purchases still cost XP":"Все режимы открыты. Покупки расходуют XP";
-    label(hint,.065f,.744f,1.34f,.055f,1,.75f,.39f);
-    label(en?"Enter / X   Buy     1-3   Quick buy":"Enter / X   Купить     1-3   Быстрая покупка",.065f,.883f,.91f,.048f,.75f,.87f,.95f);
-    label(en?"Esc / B   Close":"Esc / B   Выйти",1.235f,.882f,.36f,.051f,.85f,.96f,1,1);
+    if(a.time<a.upgradeNoticeUntil) hint=a.upgradeNotice;
+    else if(full) hint=en?"Maximum tier reached":"Достигнут максимальный уровень";
+    else if(choice==2) hint=(en?"Armor capacity   ":"Запас брони   ")+std::to_string((int)g.maxArmor())+"   +15";
+    else hint=(en?"Modes   ":"Режимы   ")+std::to_string(g.availableModes(choice))+" / 5"+
+        (a.menu.flags.unlockAll ? (en?"     All modes open":"     Открыты все режимы"):(en?"     +1 mode":"     +1 режим"));
+    label(hint,.118f,.747f,1.24f,.053f,.93f,.79f,.52f);
+#ifdef HR_PC
+    label(en?"Enter   Buy     1–3   Quick buy":"Enter   Купить     1–3   Быстрая покупка",.079f,.883f,.91f,.048f,.7f,.89f,.9f);
+    label(en?"Esc   Exit":"Esc   Выход",1.23f,.88f,.34f,.05f,.86f,1,1,1);
+#else
+    label(en?"Tap a category to buy":"Коснитесь категории для покупки",.079f,.883f,.91f,.048f,.7f,.89f,.9f);
+    label(en?"Exit":"Выход",1.23f,.88f,.34f,.05f,.86f,1,1,1);
+#endif
 }
 
 // eye: Cardboard — рисуем в кадр одного глаза (FBO fbW x fbH) только панели на оружии и экранный HUD, без кнопок/крови
@@ -1910,7 +2250,10 @@ static void drawTerminal(App& a) {
     auto& screen=a.terminal;
     if (a.upgradeSel!=screen.lastSelection) {
         screen.lastSelection=a.upgradeSel; screen.selectionAt=a.time;
-        if (!a.game.terminalAction) a.game.terminalAction=3;
+        if (!a.game.terminalAction) {
+            a.game.terminalAction=3;
+            a.game.terminalCue(Game::TerminalCue::Hover);
+        }
     }
     if (a.cardboard || !screen.prepare(a.A,a.renderScale<.7f || sizeof(void*)==4)) {
         screen.mapped=false; paintTerminal(a,false); return;
@@ -1926,6 +2269,25 @@ static void drawTerminal(App& a) {
     a.W=w;a.H=h;
     glBindFramebuffer(GL_FRAMEBUFFER,prior); glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
     screen.draw(a.time);
+}
+
+static void drawStoryHud(App& a, int width, int height) {
+    if (!a.inMenu && !a.loadPending && !a.upgradeOpen && a.menuOk) {
+        a.survival.draw(width,height,a.menu);
+        if (a.storyRemaining > 0.f)
+            a.hud.drawStory(width,height, a.menu, a.story.title, a.story.description.empty() ? a.story.text : a.story.description,
+                            a.story.speaker, a.storyAge, a.storyRemaining, a.story.subtitleEnt >= 0, a.story.hint);
+        if (a.objectiveRemaining > 0.f) {
+            const char* status = a.objective.status == Ent::Available ? "UI_message_objective_added" :
+                                 a.objective.status == Ent::Completed ? "UI_message_objective_completed" : "UI_message_objective_failed";
+            a.hud.drawStory(width,height,a.menu,status,a.objective.title,"",5.f-a.objectiveRemaining,a.objectiveRemaining,false,false,true);
+        }
+        if (a.world.currentLook >= 0 && (a.storyRemaining <= 0.f || a.objectiveRemaining <= 0.f)) {
+            const Ent& e = a.world.ents[a.world.currentLook];
+            const float age = a.world.time - a.world.lookSince;
+            a.hud.drawStory(width,height,a.menu,"",e.storyText,e.storyPortrait,age,1.f,false,e.storyHint,a.storyRemaining > 0.f);
+        }
+    }
 }
 
 static void drawUI(App& a, float progress, bool eye = false) {
@@ -1982,7 +2344,11 @@ static void drawUI(App& a, float progress, bool eye = false) {
             F.draw(M, nm, 0, h * 0.5f, h, cr * 1.4f, cg * 1.4f, cb * 1.4f, al, 1);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         }
-        if (eye) { a.hud.drawScreen(a.fbW / 2, a.fbH, hs, a.time); return; }   // кадр глаза потом сжимается в половину экрана
+        if (eye) {
+            a.hud.drawScreen(a.fbW / 2, a.fbH, hs, a.time);
+            drawStoryHud(a,a.fbW/2,a.fbH); // одна раскладка на оба глаза Cardboard
+            return;
+        }
         a.hud.drawScreen(a.W, a.H, hs, a.time);
         glUseProgram(a.uiProg); glBindVertexArray(a.uiVao); glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND);
 #ifndef HR_PC   // экранные кнопки — только для сенсорного экрана
@@ -2054,10 +2420,7 @@ static void drawUI(App& a, float progress, bool eye = false) {
         a.hud.drawUse(a.W,a.H,a.menu,a.W*.5f,a.H*.6f,a.time);
     } else
 #endif
-    if (!a.inMenu && !a.loadPending && !a.upgradeOpen && a.menuOk && a.storyRemaining > 0.f) {
-        a.hud.drawStory(a.W, a.H, a.menu, a.story.title, a.story.description.empty() ? a.story.text : a.story.description,
-                        a.story.speaker, a.storyAge, a.storyRemaining, a.story.subtitleEnt >= 0, a.story.hint);
-    }
+    drawStoryHud(a,a.W,a.H);
     glBindVertexArray(0); glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
 }
 
@@ -2197,6 +2560,18 @@ static void collectHolograms(App& a, const float* cam, std::vector<Screens::Holo
         memcpy(item.m, screen.m, sizeof item.m);
         item.w = screen.aixW;
         item.h = screen.aixH;
+        if (screen.parent>=0) for(int id:a.world.ents[screen.parent].kids) {
+            const auto& other=a.world.ents[id];
+            if(id==(int)i || other.aixW!=item.w || other.aixH!=item.h || !other.active ||
+               !other.visible || other.destroyed || other.aixAlpha<=0.f) continue;
+            float dist2=0, facing=0, l1=0, l2=0;
+            for(int k=0;k<3;k++){
+                const float d=other.m[k+12]-screen.m[k+12];
+                const float v=other.m[k+4], u=screen.m[k+4];
+                dist2+=d*d; facing+=v*u; l1+=v*v; l2+=u*u;
+            }
+            if(dist2<.01f && facing<0 && facing*facing>.995f*l1*l2) { item.paired=true; break; }
+        }
         item.alpha = screen.aixAlpha * std::min(1.f, (90.f - distance) / 18.f);
         item.scene = a.screens.holoScene(screen.aix);
         item.seed = (uint32_t)i * 2654435761u;
@@ -2484,7 +2859,7 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
             bool ar = zone != nullptr;
             AreaLight dflt; const AreaLight& Z = ar ? *zone : dflt;
             glUniform1f(glGetUniformLocation(a.blProg[2], "uK"), bloom ? Z.glowStr * 1.6f * fx.glow : 0.f);
-            glUniform4f(glGetUniformLocation(a.blProg[2],"uStyle"),fx.sharpness,fx.exposure,fx.saturation,(stereo || a.inMenu) ? 0.f : fx.drops);
+            glUniform4f(glGetUniformLocation(a.blProg[2],"uStyle"),fx.sharpness,fx.exposure,fx.saturation,(stereo || a.inMenu) ? 0.f : fx.drops*a.rainExposure);
             const bool finish=!stereo && (!a.inMenu || a.menu.previewLook());
             const bool custom=finish && fx.look.enabled;
             uploadLook(a,custom ? fx.look : LookSettings{});
@@ -2559,33 +2934,64 @@ static void frame(App& a) {
 #ifdef HR_PC
     const bool testPower = getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"power");
     const bool testTerminal = getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"terminal");
-    if (testPower || testTerminal) dt = 1.f/30.f;
+    const bool testObjectives = getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"objectives");
+    const bool testSurvival = getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"survival");
+    if (testObjectives || testSurvival) dt = .1f;
+    const bool testGorilla=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"gorilla");
+    const bool testEmp=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"emp");
+    const bool testNovak=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"novak");
+    if (testNovak) dt = .1f;
+    if (testPower || testTerminal || testGorilla || testEmp) dt = 1.f/30.f;
 #endif
     a.last = now;
     a.time += dt;
+    if(a.campaignPlaying && a.time-a.saveTime>2.f && !a.saves.base.empty()) saveCampaign(a);
     if (!a.upgradeOpen) a.game.terminalEnt=-1;
-    if (!a.inMenu && !a.loadPending && a.level && a.menuOk) {
+    // У меню общая holdAll, у терминала останавливаем только голос с таймером брифинга.
+    if (!a.inMenu && a.storyVoiceHeld != a.upgradeOpen) {
+        if (!a.upgradeOpen)
+            a.game.terminalCue(Game::TerminalCue::Leave, !a.storyVoiceId && a.storyQueue.empty());
+        a.storyVoiceHeld = a.upgradeOpen;
+        a.mixer.holdVoice(a.storyVoiceId,a.storyVoiceHeld);
+    }
+    if (!a.inMenu && !a.loadPending && !a.upgradeOpen && a.level && a.menuOk) {
+        a.objectiveRemaining = std::max(0.f,a.objectiveRemaining-dt);
         if (a.storyRemaining > 0.f) {
             a.storyAge += dt;
             const float before = a.storyRemaining;
             a.storyRemaining = std::max(0.f, before - dt);
             if (before > 0.28f && a.storyRemaining <= 0.28f) a.menu.storyCue(false);
-            if (a.storyRemaining == 0.f && a.story.subtitleEnt >= 0) a.world.fire(a.story.subtitleEnt, "OnSubtitleEnd");
+            if (a.storyRemaining == 0.f) finishStory(a);
         } else if (!a.storyQueue.empty()) {
             a.story = std::move(a.storyQueue.front());
             a.storyQueue.pop_front();
             a.storyAge = 0.f;
             const std::string& key = a.story.description.empty() ? a.story.text : a.story.description;
-            const std::string body = a.menu.text(key, key.c_str());
-            a.storyRemaining = std::max(4.f, std::min(18.f, 2.f + body.size() * 0.035f));
+            const std::string body = Hud::storyText(a.menu,key);
+            const auto chars = std::count_if(body.begin(),body.end(),[](unsigned char c){ return (c & 0xC0) != 0x80; });
+            a.storyRemaining = body.empty() ? 0.f : std::max(4.f,std::min(18.f,2.f + chars * .055f));
             const Pcm* clip = a.menu.storyVoice(a.story.voice.empty() ? key : a.story.voice);
+            if (!clip && !a.story.voice.empty() && a.story.voice != key) clip = a.menu.storyVoice(key);
+            if (!clip && !a.story.title.empty() && a.story.title != key) clip = a.menu.storyVoice(a.story.title);
             a.storyVoiceId = 0;
             if (clip && clip->rate > 0) {
-                a.storyVoiceId = a.mixer.play(clip, 0.92f);
+                a.game.stopTerminalSpeech();
+                a.storyVoiceId = a.mixer.playNarration(clip, 1.f);
                 a.storyRemaining = std::max(a.storyRemaining, (float)clip->frames() / clip->rate + 0.45f);
             }
-            a.menu.storyCue(true);
-            LOGI("comms: %s (%s, voice %s)", key.c_str(), a.menu.flags.lang ? "en" : "ru", a.storyVoiceId ? "playing" : "none");
+            if (a.storyRemaining > 0.f) a.menu.storyCue(true);
+            if (a.world.ents[a.story.source].storyKind == 1) a.world.fire(a.story.source,"OnMessageShown");
+            if (a.storyRemaining == 0.f) finishStory(a); // пропуск отсутствующего текста не блокирует сценарий
+            LOGI("comms: %s (%s, voice %s) text=%zu queue=%zu", key.c_str(), a.menu.flags.lang ? "en" : "ru",
+                 a.storyVoiceId ? "playing" : clip ? "loaded" : "none", (size_t)chars, a.storyQueue.size());
+        } else if (a.world.currentLook >= 0 && a.checkedLookVoice != a.world.lookSince) {
+            // Например, l3_o1 имеет оригинальную запись, хотя поступает только при взгляде.
+            a.checkedLookVoice = a.world.lookSince;
+            const auto& look = a.world.ents[a.world.currentLook];
+            if (const Pcm* clip = a.menu.storyVoice(look.storyText)) {
+                a.game.stopTerminalSpeech();
+                a.storyVoiceId = a.mixer.playNarration(clip,1.f);
+            }
         }
     }
     padPoll(a, dt);
@@ -2672,17 +3078,32 @@ static void frame(App& a) {
         float progress = 0.f;
         bool loaded = false;
         if (a.loadPending) {
-            // первый кадр ролика уже на экране — синхронная часть загрузки (геометрия, объекты) пойдёт под звук
-            if (a.load.hasFrame() || a.load.time() > 1.5f) {
+            // Сначала показываем заголовок или первый кадр циклической заставки.
+            if (a.load.preparingIntro() ? a.load.time() > 0.f : a.load.hasFrame() || a.load.time() > 1.5f) {
                 auto t0 = std::chrono::steady_clock::now();
                 int st = a.loadStage, sb = a.loadSub;
                 bool done = startLevelStep(a, a.loadStage, a.loadSub);
                 long long ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
                 if (ms > 30 || st != 3) LOGI("loading: этап %d.%d — %lld мс", st, sb, ms);
-                if (done) { a.loadPending = false; a.loadStage = 0; a.loadSub = 0; }
+                if (a.load.preparingIntro()) progress = .06f*std::min(6,a.loadStage);
+                if (done) {
+                    a.loadPending = false; a.loadStage = 0; a.loadSub = 0;
+                    if(!a.level) {
+                        a.load.end();
+                        if(a.menuOk) { a.inMenu=true; a.menu.enter(false); }
+                        else ANativeActivity_finish(a.app->activity);
+                        return;
+                    }
+                    a.load.startIntro(a.A);
+                }
                 a.last = std::chrono::steady_clock::now();
             }
-        } else if (a.level && !a.level->ready()) progress = a.level->loadStep(a.A, 40);
+        } else if (a.level && !a.level->ready()) {
+            const bool intro = a.load.levelIntro();
+            const int budget = intro && !getenv("HR_SMOKE") ? 8 : 40;
+            const float textures = a.level->loadStep(a.A,budget);
+            progress = intro ? .36f + .64f*textures : textures;
+        }
         else { progress = 1.f; loaded = true; }
         if (!a.loadPending && !a.level) { progress = 1.f; loaded = true; }
         if (vrOn) { vrReadHands(dt); if (vrAnyPress()) a.load.tap(); }
@@ -2698,23 +3119,30 @@ static void frame(App& a) {
     }
     float progress = 1.f;
     if (a.level && !a.level->ready()) progress = a.level->loadStep(a.A, 30);
-    // конец уровня: через 2 с — следующий уровень (NextLevel оригинала; нет такого — следующий по списку)
+    // Unknown transitions must not send players to an unrelated survival map.
     if (a.world.levelDone && a.level && !a.inMenu) {
         static float endT = 0; endT += dt;
         if (endT > 2.f) {
             endT = 0;
             std::string nx = a.world.levelNext;
             a.world.levelDone = false;
+            const int current=hr::chapterIndex(hr::chapterId(a.levels[a.levelIdx]));
+            if(current<hr::chapterCount){
+                a.menu.campaign.completed|=1u<<current;
+                saveCampaign(a);
+                if(nx.empty() && current+1<hr::chapterCount) nx=hr::chapterIds[current+1];
+            }
             int idx = -1;
             for (size_t i = 0; i < a.levels.size(); i++) if (levelDirName(a.levels[i]) == nx) idx = (int)i;
-            if (nx == "_quit" && a.menuOk) {   // финал игры — в главное меню
-                LOGI("level end: игра пройдена");
-                if (a.level) { a.game.stopSounds(); a.level->destroy(); a.level.reset(); }
+            if (idx<0) {
+                LOGI("level end: return to menu, next='%s'",nx.c_str());
+                if(!a.menuOk) return;
+                a.campaignPlaying=false;
+                a.game.stopSounds(); a.game.stopMusic(); resetStory(a); releaseLevel(a);
                 a.inMenu = true; a.menu.enter(false);
                 if (vrOn) { vrScreenTarget(); vrScreenPresent(a); } else eglSwapBuffers(a.dpy, a.surf);
                 return;
             }
-            if (idx < 0) idx = (a.levelIdx + 1) % std::max<size_t>(1, a.levels.size());
             LOGI("level end: %s -> %s", levelDirName(a.levels[a.levelIdx % a.levels.size()]).c_str(), levelDirName(a.levels[idx]).c_str());
             a.levelIdx = idx;
             beginLoad(a, true);
@@ -2849,7 +3277,15 @@ static void frame(App& a) {
             return;
         }
         if (a.gameOk) {
-            a.world.update(dt, a.player.pos, a.cam, fwd);
+            float previous[3]; memcpy(previous, a.player.pos, sizeof previous);
+            float oldYaw = a.yaw;
+            a.world.update(dt, a.player.pos, a.cam, fwd, &a.yaw);
+            if (!a.upgradeOpen) a.survival.update(a.game,a.world,a.player.pos,dt);
+            for (int k = 0; k < 3; ++k) a.cam[k] += a.player.pos[k] - previous[k];
+            if (a.yaw != oldYaw) {
+                right[0] = sinf(a.yaw); right[1] = -cosf(a.yaw);
+                fwd[0] = -cosf(a.pitch) * right[1]; fwd[1] = cosf(a.pitch) * right[0];
+            }
             for (auto& E : a.world.ents) if (E.fx == 1 && E.active && !E.destroyed) a.game.sparkFx(&E.m[12], dt);
             a.game.lockButtons(a.world);
             a.useEnt = a.world.usable(a.cam, fwd);
@@ -2873,6 +3309,16 @@ static void frame(App& a) {
     // кнопки и надписи — в полном разрешении
     bool scaled = false;
     const auto& quality = a.menu.flags;
+    const bool wetCamera = a.gameOk && a.level && (quality.wetness>0 || quality.drops>0) &&
+        a.game.rainExposed(*a.level,a.cam);
+    const float targetExposure=wetCamera?1.f:0.f;
+    if(!a.rainSampled || !a.game.rainEnabled()) a.rainExposure=targetExposure;
+    else a.rainExposure+=std::clamp(targetExposure-a.rainExposure,-dt*2.f,dt*2.f);
+    if(!a.rainSampled && a.level && a.level->ready()){
+        LOGI("weather: rain=%d exposed=%d puddles=%.2f drops=%.2f",int(a.game.rainEnabled()),int(wetCamera),
+            quality.wetness*a.rainExposure,quality.drops*a.rainExposure);
+        a.rainSampled=true;
+    }
     if (a.fboFail || !quality.targetFps || a.cardboard || a.scaleLimit != quality.rscale || a.scaleTarget != quality.targetFps) {
         a.renderScale = a.fboFail ? 1.f : quality.rscale;
         a.scaleLimit = quality.rscale; a.scaleTarget = quality.targetFps;
@@ -2902,7 +3348,8 @@ static void frame(App& a) {
     if (landView) for (int k = 0; k < 3; k++) a.cam[k] += lOff[k];
     if (a.level && a.level->vertCount) {
         float P[16], V[16], VP[16], pl[6][4];
-        perspective((a.cardboard ? a.menu.flags.cbFov : a.menu.flags.fov + a.fovKick * 7.f * quality.cameraSpeedFov) * 3.14159f / 180.f, a.cardboard ? a.W * 0.5f / a.H : (float)a.W / a.H, 0.1f, 1500.f, P);
+        // The distant skyline spans 2.4 km. A 1500 m far plane cuts a disk out of the sky sphere.
+        perspective((a.cardboard ? a.menu.flags.cbFov : a.menu.flags.fov + a.fovKick * 7.f * quality.cameraSpeedFov) * 3.14159f / 180.f, a.cardboard ? a.W * 0.5f / a.H : (float)a.W / a.H, 0.1f, 4096.f, P);
         {
             float sh = a.gameOk && !a.fly ? a.game.shake * quality.cameraShake : 0.f;
             float rk = a.gameOk && !a.fly ? a.game.recoil * a.game.recoil * 0.02f : 0.f;   // отдача подбрасывает взгляд
@@ -2944,7 +3391,7 @@ static void frame(App& a) {
                 }
                 float norm=std::max(.001f,sqrtf(direction[0]*direction[0]+direction[1]*direction[1]+direction[2]*direction[2]));
                 for (int j=0;j<3;j++) viewF[j]=direction[j]/norm;
-                perspective(1.04719755f,aspect,.075f,1500.f,P);
+                perspective(1.04719755f,aspect,.075f,4096.f,P);
                 lookDir(a.cam,viewF,V);
                 float pv[16]; mul(P,V,pv); mul(pv,model,a.terminal.transform);
             } else {
@@ -2979,7 +3426,7 @@ static void frame(App& a) {
         { static int ne = -1; if (ne < 0) { const char* v = getenv("HR_NOENV"); ne = v ? atoi(v) : 0; } a.level->envMaps = ne != 1; a.level->envDbg = ne == 2; }
         a.level->envMaps &= quality.reflection;
         a.level->details = quality.detail && !(getenv("HR_NODET") && *getenv("HR_NODET") == '1');
-        a.level->wetness = quality.wetness; a.level->ripple = quality.ripple; a.level->reflectGain = quality.reflectGain;
+        a.level->wetness = quality.wetness*a.rainExposure; a.level->ripple = quality.ripple; a.level->reflectGain = quality.reflectGain;
         a.level->lowCostWet = quality.lowCostWet;
         { static const float DD[3] = {0.65f, 1.f, 1.5f}; a.level->drawDist = DD[a.menu.flags.dist]; }
         a.game.fxHigh = a.menu.flags.fx != 0;
@@ -3049,6 +3496,84 @@ static void frame(App& a) {
 #ifdef HR_PC
     if (getenv("HR_SMOKE") && a.level && a.level->ready() && a.gameOk) {
         static int frames = 0;
+        if (getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"switch") && frames==5) {
+            static int next=0;
+            const char* sequence[]={"low3","mid3","level2"};
+            LOGI("test switch: step=%d map=%s GL=%x", next,levelDirName(a.levels[a.levelIdx]).c_str(),glGetError());
+            if(next<3) {
+                for(int i=0;i<int(a.levels.size());i++) if(levelDirName(a.levels[i])==sequence[next]){
+                    next++; frames=0; a.levelIdx=i;
+                    beginLoad(a,true);
+                    return;
+                }
+            }
+        }
+        if (testEmp) {
+            static float center[3] = {};
+            a.game.god = true;
+            if (frames==0 || frames==10 || frames==30 || frames==45) {
+                int phase=frames==0?0:frames==10?1:frames==30?2:3;
+                bool result=a.game.testEmp(*a.level,phase,center);
+                LOGI("test emp phase=%d ok=%d at=%.2f %.2f %.2f",phase,(int)result,center[0],center[1],center[2]);
+            }
+#ifdef _WIN32
+            extern void pcTestShot(const char*);
+            if (frames==14) pcTestShot("pulse");
+            if (frames==27) pcTestShot("frozen");
+#endif
+        }
+        if (testNovak) {
+            static int ids[4] = {-1,-1,-1,-1};
+            static bool ok = true;
+            if (frames == 0) {
+                a.game.god = true;
+                const int before = a.game.total;
+                for (int i = 0; i < 4; ++i) {
+                    ids[i] = a.world.named("spawnpoint_profesor_0" + std::to_string(i + 1));
+                    if (ids[i] < 0) { ok = false; continue; }
+                    a.world.call(ids[i], "Activate()");
+                }
+                ok = ok && a.game.total == before && a.game.escapes.size() == 2;
+                LOGI("test novak spawn ok=%d actors=%zu", (int)ok, a.game.escapes.size());
+            }
+            if (frames == 35) {
+                bool run = false, clip = false;
+                for (const auto& actor : a.game.escapes) {
+                    if (actor.source == ids[0] && actor.path >= 0)
+                        run = fabsf(actor.pos[0]-37.3569f)<.1f && fabsf(actor.pos[1]+48.79266f)<.1f;
+                    if (actor.source == ids[1] && actor.path < 0)
+                        clip = actor.clip && actor.clip->name=="professor_escape_000" && fabsf(actor.duration-8.f)<.01f;
+                }
+                ok = ok && run && clip;
+                LOGI("test novak midway ok=%d run=%d clip=%d", (int)ok, (int)run, (int)clip);
+            }
+            if (frames == 72) ok = ok && a.game.escapes.size()==1 && a.game.escapes.front().source==ids[1];
+            if (frames == 82) {
+                for (int i=0; i<4; ++i) if (ids[i]>=0) {
+                    const auto& e = a.world.ents[ids[i]];
+                    ok = ok && !e.spawnAlive && e.spawnDone == (i<2 ? 1 : 0);
+                }
+                ok = ok && a.game.escapes.empty();
+                LOGI("test novak complete ok=%d actors=%zu", (int)ok, a.game.escapes.size());
+            }
+        }
+        if (testGorilla) {
+            const float distance=getenv("HR_TEST_DISTANCE")?float(atof(getenv("HR_TEST_DISTANCE"))):4.4f;
+            const float at[3]={a.player.pos[0]+distance*cosf(a.yaw),a.player.pos[1]+distance*sinf(a.yaw),a.player.pos[2]+.03f};
+            const bool burst=getenv("HR_TEST_BURST")!=nullptr;
+            if(frames==0 || frames==18 || (!burst && (frames==36 || frames==54))) {
+                int phase=burst && frames==18?4:frames/18;
+                bool result=a.game.testGorilla(*a.level,at,a.yaw+3.14159265f,phase);
+                LOGI("test gorilla phase=%d ok=%d at=%.2f %.2f %.2f",phase,(int)result,at[0],at[1],at[2]);
+            }
+#ifdef _WIN32
+            extern void pcTestShot(const char*);
+            if (frames==15) pcTestShot("armour");
+            if (frames==25) pcTestShot("plate");
+            if (frames==43) pcTestShot("arm");
+            if (frames==68) pcTestShot("end");
+#endif
+        }
         if (frames == 0) {
             const char* ui = getenv("HR_TEST_UI");
             if (testPower) a.game.testCircuits(*a.level,true);
@@ -3064,7 +3589,13 @@ static void frame(App& a) {
             }
         }
         if (testTerminal && frames==36) a.upgradeSel=1;
-        if (++frames == (testPower ? 45 : testTerminal ? 65 : 12)) {
+        const bool objectiveReady = a.objectiveRemaining > 0.f && a.objectiveRemaining <= 4.2f;
+        if (testSurvival && frames==69) a.survival.testAdvance(a.game,a.world,a.player.pos);
+        if (++frames == (testSurvival ? 84 : testNovak ? 84 : testEmp ? 48 : testGorilla ? 72 : testPower ? 45 : testTerminal ? 65 : testObjectives ? 250 : 12) ||
+            (testObjectives && objectiveReady)) {
+            if (testObjectives) LOGI("smoke: objectives %s title=%s status=%d tasks=%zu queue=%zu looks=%zu time=%.2f",
+                objectiveReady ? "visible" : "timeout", a.objective.title.c_str(), (int)a.objective.status,
+                a.objectives.size(), a.storyQueue.size(), a.world.lookHints.size(), a.world.time);
             if (testTerminal) LOGI("terminal pick: center=%d mapped=%d ent=%d",
                 terminalHit(a,a.W*.5f,a.H*.5f),a.terminal.mapped,a.game.terminalEnt);
             if (testPower) a.game.testCircuits(*a.level,false);
@@ -3232,7 +3763,7 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
         int b = hitBtn(a, x, y);
         if (b == 0) {   // в главное меню
             if (a.menuOk) pauseToMenu(a);
-            else { a.levelIdx = (a.levelIdx + 1) % std::max<size_t>(1, a.levels.size()); startLevel(a); }
+            else { a.levelIdx = (a.levelIdx + 1) % std::max<size_t>(1, a.levels.size()); beginLoad(a,true); }
         }
         else if (b == 3) { if (a.fly) a.fast = !a.fast; else a.dashReq = true; }
         else if (b == 8) { a.game.toggleFlashlight(); }
@@ -3295,7 +3826,7 @@ static void onCmd(android_app* app, int32_t cmd) {
         }
     }
     else if (cmd == APP_CMD_TERM_WINDOW) termGL(a);
-    else if (cmd == APP_CMD_PAUSE) { releaseControls(a); if (a.gameOk) a.game.stopSounds(); a.mixer.pause(true); }
+    else if (cmd == APP_CMD_PAUSE) { saveCampaign(a); releaseControls(a); if (a.gameOk) a.game.stopSounds(); a.mixer.pause(true); }
     else if (cmd == APP_CMD_LOST_FOCUS) releaseControls(a);
     else if (cmd == APP_CMD_RESUME) a.mixer.pause(false);
 }

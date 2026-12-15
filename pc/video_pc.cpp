@@ -154,7 +154,12 @@ void VideoPlayer::run() {
         IMFSample* got = ob.pSample;
         out++;
         if (quit) { if (provides && got) got->Release(); break; }
-        if (clock() - at > 0.12) { dropped++; if (provides && got) got->Release(); continue; }   // отстали — догоняем
+        if (clock() - at > 0.12) {
+            dropped++;
+            if (provides && got) got->Release();
+            if (outB) outB->SetCurrentLength(0);
+            continue;
+        }
         IMFMediaBuffer* cb = nullptr;
         if (got && SUCCEEDED(got->ConvertToContiguousBuffer(&cb))) {
             BYTE* p = nullptr; DWORD len = 0;
@@ -217,6 +222,11 @@ bool VideoPlayer::update() {
     else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w / 2, h / 2, GL_RG, GL_UNSIGNED_BYTE, uv);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    // Возвращаем свободный NV12-буфер декодеру. Не отнимаем уже готовый следующий кадр.
+    {
+        std::lock_guard<std::mutex> l(mu);
+        if (!hasPend) f.swap(pend);
+    }
     fw = w; fh = h;
     frames++;
     return true;
@@ -245,6 +255,9 @@ void VideoPlayer::draw(int W, int H, float alpha) {
 void VideoPlayer::close() {
     quit = true;
     if (th.joinable()) th.join();
+    if (serial) LOGI("video: presented %d, received %llu, replaced %llu", frames,
+                     (unsigned long long)serial,(unsigned long long)(serial-frames));
+    serial = shown = 0; frames = 0; clockOn = false; done = true;
     if (prog) { glDeleteProgram(prog); glDeleteVertexArrays(1, &vao); glDeleteTextures(1, &tex); glDeleteTextures(1, &texUV); }
     prog = vao = tex = texUV = 0; fw = fh = 0;
     pend.clear(); hasPend = false;

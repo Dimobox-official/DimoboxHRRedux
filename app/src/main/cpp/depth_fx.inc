@@ -3,7 +3,7 @@
 static bool wantDepthFx(const App& a) {
     const auto& f=a.menu.flags;
     return !a.depthFxBlocked && !a.inMenu && !a.cardboard && !f.cardboard && !vrActive() && a.gameOk
-        && (f.ao>0 || (!f.lowCostWet && f.ssr>0 && f.wetness>0 && f.reflection && f.reflectGain>0));
+        && (f.ao>0 || (a.game.rainEnabled() && !f.lowCostWet && f.ssr>0 && f.wetness>0 && f.reflection && f.reflectGain>0));
 }
 
 static bool initDepthFx(App& a, int w, int h) {
@@ -42,21 +42,12 @@ float obscurance(vec3 p,vec3 n,vec2 uv,vec2 px) {
     }
     return min(.6,sum*.29)*(1.0-smoothstep(14.0,32.0,-p.z));
 }
-// Same world-space basins as the wet surface shader in level.cpp.
-float noiseWet(vec2 p) {
-    vec2 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f);
-    vec4 h=fract(dot(i,vec2(.1031,.11369))+vec4(0,.1031,.11369,.21679));
-    h*=h+33.33; h=fract(h*(h+19.19));
-    return mix(mix(h.x,h.y,f.x),mix(h.z,h.w,f.x),f.y);
-}
 vec2 projectUV(vec3 q) { return .5-.5*q.xy/(q.z*uP.xy); }
 vec4 reflected(vec3 p,vec3 n,vec2 uv) {
     vec3 up=uView[2], eye=normalize(-p);
     float level=dot(n,up), angle=dot(eye,up);
     if(level<.93 || angle<.045 || -p.z>27.0) return vec4(0);
-    vec2 world=uCam+(transpose(uView)*p).xy;
-    float basin=.67*noiseWet(world*.58)+.33*noiseWet(mat2(1.9,1.4,-1.4,1.9)*world);
-    float pool=smoothstep(.59,.70,basin+.27*uFx.z)*uFx.z*smoothstep(.93,.995,level);
+    float pool=min(uFx.z,1.0-textureLod(uScene,uv,0.0).a)*smoothstep(.93,.995,level);
     if(pool<.015) return vec4(0);
     vec3 r=reflect(-eye,normalize(mix(up,n,.3)));
     vec3 start=p+up*.035;
@@ -193,7 +184,8 @@ static void applyDepthFx(App& a, const float* P, const float* V) {
     float view[]={V[0],V[1],V[2],V[4],V[5],V[6],V[8],V[9],V[10]};
     glUniformMatrix3fv(glGetUniformLocation(p,"uView"),1,GL_FALSE,view);
     glUniform2f(glGetUniformLocation(p,"uCam"),a.cam[0],a.cam[1]);
-    glUniform4f(glGetUniformLocation(p,"uFx"),f.ao,!f.lowCostWet && f.reflection && f.wetness>0 && f.reflectGain>0 ? f.ssr:0.f,f.wetness,f.reflectGain);
+    float wet=f.wetness*a.rainExposure;
+    glUniform4f(glGetUniformLocation(p,"uFx"),f.ao,!f.lowCostWet && f.reflection && wet>0 && f.reflectGain>0 ? f.ssr:0.f,wet,f.reflectGain);
     glDrawArrays(GL_TRIANGLES,0,3);
     glBindFramebuffer(GL_FRAMEBUFFER,a.fbo);
     // Detach Z while reading it in the bilateral resolve to avoid a texture feedback loop.

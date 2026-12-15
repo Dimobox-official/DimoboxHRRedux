@@ -9,7 +9,6 @@
 // потом бегут к нему и атакуют. Оружие — CLN (data/items/gun_kinetic) в режиме пулемёта.
 #include "game.h"
 #include "world.h"
-#include "gorilla_debris.h"
 #include "level.h"
 #include "dds.h"
 #include "script.h"
@@ -19,6 +18,7 @@
 #include <cstdio>
 #include <android/log.h>
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "HRMobile", __VA_ARGS__)
+#include "gorilla_debris.h"
 
 static float frand() { return (float)rand() / (float)RAND_MAX; }
 static float frnd(float a, float b) { return a + (b - a) * frand(); }
@@ -293,6 +293,7 @@ bool Game::init(const Archives& A, Mixer* mixer, Scripts* S) {
         if (std::string(m.path).find("gorillas/gorillas") != std::string::npos && sm->vao) {
             std::set<std::string> dn;
             for (const char* n : GORILLA_DEBRIS) dn.insert(n);
+            markGorillaParts(*sm);
             sm->markDebris(dn);
         }
         models.push_back(std::move(sm));
@@ -336,13 +337,22 @@ bool Game::init(const Archives& A, Mixer* mixer, Scripts* S) {
     defs.push_back({"levi_fighter", 15, 120, 1.f, 0.f, 0, 0.f, 1.2f, 2.3f, "fly_idle_1", "fly_run_1", "dive_attack", "fold_left", "fold_right", "dodge_right", false});   // 14
     defs.back().fly = true; defs.back().sfx = 4; defs.back().shot = 3; defs.back().fireCd = 5.f; defs.back().fireDist = 50; defs.back().shotDmg = 30; defs.back().burst = 6; defs.back().xp = 30;
 
+    // Load the maintenance robot's geometry and audio only on maps using it.
+    defs.push_back({"concrete_mixer", (int)models.size(), 40, .78f, 0, 0, 0, .6f, 1.5f,
+                    "sleeping_idle", "mixing_run", nullptr, nullptr, nullptr, "scared_hit", false}); // 15
+    defs.back().neutral = true; defs.back().sfx = 5; defs.back().xp = 0; defs.back().drops = 0;
+    models.emplace_back(new SkinnedModel());
+
     // Scale once when loading definitions. Spawn, scanner and scripted hits see the same maximum.
     const char* profile = std::getenv("HR_BALANCE");
     const std::string balance = profile ? profile : "redux";
     const bool classic = balance=="classic", story = balance=="story", challenge = balance=="challenge";
     for (auto& d : defs) {
+        if (d.neutral) continue;
         const float hpScale = classic ? 1.f : story ? .80f : challenge ? 1.10f : d.hp>=300 ? .94f : 1.f;
         const float hitScale = classic ? 1.f : story ? .68f : challenge ? 1.15f : .94f;
+        // The armored melee template has 600 HP. Keep the explicit classic profile intact.
+        if (d.sfx == 1 && !classic) d.hp = std::max(600.f, d.hp * 1.35f);
         d.hp = std::max(1.f, std::round(d.hp*hpScale));
         d.damage *= hitScale;
         d.shotDmg *= hitScale;
@@ -639,6 +649,7 @@ const Sfx& Game::voice(int set, int what) const {
     case 2: { const Sfx* v[5] = {&snd.cybWake, &snd.cybAttack, &snd.cybPain, &snd.cybDeath, &snd.cybStep}; return *v[what]; }
     case 3: { const Sfx* v[5] = {&sZombTaunt, &sZombAttack, &sZombPain, &sZombDeath, &sZombStep}; return *v[what]; }
     case 4: { const Sfx* v[5] = {&sLeviEngine, &sLeviShoot, &sLeviPain, &sLeviBoom, &snd.none}; return *v[what]; }
+    case 5: { const Sfx* v[5] = {&snd.mixerWake, &snd.none, &snd.mixerPain, &snd.mixerDeath, &snd.mixerStep}; return *v[what]; }
     default: return snd.none;
     }
 }
@@ -1009,10 +1020,154 @@ int Game::rayEnemies(const float* o, const float* d, float maxT, float& bt) cons
     return best;
 }
 
+void Game::detachGorilla(Enemy& e, uint8_t part) {
+    using G = GorillaDamage;
+    if (!part || (part & e.gorilla.detached)) return;
+    SkinnedModel& m = *models[e.model];
+    auto d = std::make_shared<Enemy::Debris>();
+    if (e.clip) e.clip->sample(e.animT, e.loop, m.sk, pose); else pose = m.sk.ref;
+    skinPalette(m.sk, pose, world, d->pal);
+    enemyMatrix(e, d->M0, 0.f);
+    const float* M = d->M0;
+    float p[3] = {};
+    float totalWeight = 0.f;
+    for (size_t i = 0; i < m.pieces.size(); ++i) {
+        const auto& s = m.subs[m.pieces[i].sub];
+        if (s.part != part || s.bone < 0 || (size_t)s.bone >= d->pal.size() / 16) continue;
+        const float* B = d->pal.data() + 16 * s.bone;
+        float c[3];
+        for (int q = 0; q < 3; ++q) c[q] = B[q] * s.c[0] + B[4+q] * s.c[1] + B[8+q] * s.c[2] + B[12+q];
+        for (int q = 0; q < 3; ++q) p[q] += s.triCount * (M[q] * c[0] + M[4+q] * c[1] + M[8+q] * c[2] + M[12+q]);
+        totalWeight += s.triCount;
+        d->idx.push_back((int)i);
+    }
+    const float x = cosf(e.yaw), y = sinf(e.yaw);
+    const bool plate = part == G::Belly;
+    float side = part == G::Left ? -1.f : 1.f;
+    if (totalWeight > 0) {
+        for (float& a : p) a /= totalWeight;
+        if (!plate) side = ((p[0] - M[12])*y - (p[1] - M[13])*x < 0) ? -1.f : 1.f;
+        // A plate or arm is a single rigid assembly, including all its fingers.
+        d->c0.assign(p, p + 3); d->pos = d->c0;
+        // Clear the large outer walking supports before the arm starts falling.
+        float out = plate ? 3.8f : 2.3f, lateral = plate ? frnd(-1.6f,1.6f) : 8.5f * side;
+        d->vel = {out*x + lateral*y, out*y - lateral*x, plate ? 3.1f : 5.3f};
+        d->R = {1,0,0,0,1,0,0,0,1};
+        d->w = {frnd(-6.f,6.f), side*8.f, frnd(-4.f,4.f)};
+        d->rest = {0}; d->radius = plate ? .17f : .23f;
+        d->previous = e.deb; e.deb = d;
+        e.gorilla.detached |= part;
+    } else {
+        // Older rigs may be a single mesh. Throw a metal shard without hiding
+        // the entire torso or delaying the kill while waiting for missing parts.
+        p[0] = M[12] + .42f*x; p[1] = M[13] + .42f*y; p[2] = M[14] + 1.62f;
+        Particle chip{};
+        memcpy(chip.pos,p,12); chip.vel[0] = 3.8f*x; chip.vel[1] = 3.8f*y; chip.vel[2] = 3.f;
+        chip.life = chip.maxLife = 1.5f; chip.size = .32f; chip.grav = 13.f; chip.rotV = 8.f;
+        chip.col[0] = .68f; chip.col[1] = .72f; chip.col[2] = .77f;
+        chip.alpha = 1.f; chip.tex = 5; chip.frame = rand()%25; addPart(chip);
+    }
+    // The light stays at the severed joint; the solid mesh follows its own path.
+    const size_t joint = part == G::Left ? 15 : 20;
+    if (!plate && joint < world.size()/16) {
+        const float* J = world.data() + joint*16;
+        for (int q = 0; q < 3; ++q) p[q] = M[q]*J[12] + M[4+q]*J[13] + M[8+q]*J[14] + M[12+q];
+    }
+    float n[3] = {x, y, .35f};
+    spawnImpact(p, n, false, true);
+    if (!plate) {
+        float sideDir[3] = {side*y, -side*x, .75f};
+        spawnImpact(p, sideDir, false, true);
+    }
+    glow(p, .53f, 1.6f, .8f, .32f, .34f, .45f);
+    DynLight l{};
+    l.pos[0] = p[0] + .25f*x; l.pos[1] = p[1] + .25f*y; l.pos[2] = p[2];
+    l.col[0] = 2.2f; l.col[1] = 1.1f; l.col[2] = .42f;
+    l.r = 3.8f; l.life = l.maxLife = .44f;
+    dlights.push_back(l);
+    at(snd.impactEnemy, p, .85f, 36);
+    unsigned visible = 0, removed = 0;
+    for (const auto& s : m.subs) if (s.visible && s.tex && s.triCount && !s.fx) {
+        if (G::visible(s.part, e.gorilla.detached)) ++visible;
+        else if (s.part != G::Cracked) ++removed;
+    }
+    LOGI("gorilla: %s detached, %zu meshes, mask %u, removed=%u visible=%u", plate ? "plate" : part == G::Left ? "left arm" : "right arm", d->idx.size(), (unsigned)e.gorilla.detached, removed, visible);
+}
+
+void Game::stepGorilla(Level& lvl, Enemy& e, float dt) {
+    using G = GorillaDamage;
+    auto event = e.gorilla.step(e.hp, defs[e.def].hp, dt);
+    if (event == G::Plate) detachGorilla(e, G::Belly);
+    else if (event == G::ArmCheck) {
+        unsigned available = 0;
+        const auto& m = *models[e.model];
+        for (const auto& p : m.pieces) available |= m.subs[p.sub].part;
+        float roll = frand();
+#ifdef HR_PC
+        if (e.gorillaPreview) roll = .5f; // right arm flies out on the unobstructed side of the preview
+#endif
+        auto arm = G::chooseArm(roll, available);
+        if (arm) detachGorilla(e, arm);
+        else LOGI("gorilla: arm retained");
+    } else if (event == G::Death) {
+        LOGI("gorilla: death, mask %u, spawn %d", (unsigned)e.gorilla.detached, e.spawnEnt);
+        finishEnemy(lvl, e, 0.f, false);
+    }
+}
+
+#ifdef HR_PC
+bool Game::testGorilla(Level& level, const float* feet, float yaw, int phase) {
+    if (phase == 0) {
+        SpawnInfo s{}; s.chain = "gorilla_melee"; s.yaw = yaw;
+        if (!addEnemy(s, feet, -1, false)) return false;
+        enemies.back().gorillaPreview = true;
+        LOGI("gorilla preview: HP %.0f", enemies.back().hp);
+        return true;
+    }
+    for (int i = (int)enemies.size() - 1; i >= 0; --i) {
+        Enemy& e = enemies[i];
+        if (!e.gorillaPreview || e.state == 4) continue;
+        const float hp = defs[e.def].hp;
+        float target = phase == 1 ? .60f * hp : phase == 2 ? .30f * hp : phase == 3 ? 0.f : -10.f * hp;
+        if (e.hp > target) damageEnemy(level, i, e.hp - target, nullptr, true);
+        return true;
+    }
+    return false;
+}
+#endif
+
+void Game::finishEnemy(Level& lvl, Enemy& e, float dmg, bool heavy) {
+    if (e.state == 4) return;
+    const EnemyDef& df = defs[e.def];
+    e.state = 4; e.st = 0;
+    if (!df.neutral) ++kills;
+    if (e.spawnEnt >= 0) worldEv.push_back({e.spawnEnt, "\x01"});
+    if (df.neutral) {
+        float p[3] = {e.body.pos[0], e.body.pos[1], e.body.pos[2] + 1.f};
+        spawnExplosion(lvl.col, p, 1.8f, false); // particles only
+        at(voice(df.sfx, 3), p, .75f, 30);
+        startRagdoll(e);
+        if (!e.rag) e.gone = true;
+        return;
+    }
+    if (df.sfx == 3) {   // зомби: лужа крови; разрез или сильный удар — тело рвётся на части
+        float o[3] = {e.body.pos[0], e.body.pos[1], e.body.pos[2] + 0.6f}, dn[3] = {0, 0, -1}, t;
+        if (lvl.col.raycast(o, dn, 3.f, t)) { float hp[3] = {o[0], o[1], o[2] - t}; addDecal(hp, lvl.col.hitN, frnd(1.2f, 1.8f), 20 + rand() % 2, 1.f); }
+        e.gib = cutHit ? 1 : (dmg >= 65.f ? 2 : 0);
+    } else oilPool(lvl, e.body.pos, df.sfx == 1 ? 3.f : 1.6f);
+    startRagdoll(e);
+    if (!e.rag) setAnim(e, frand() < 0.5f ? df.death1 : df.death2, false);
+    if (df.suicide) e.boomAt = 0.05f + frand() * 0.1f;   // LotsADamage: взрыв через 0.05–0.15 с
+    else at(voice(df.sfx, 3), e.body.pos, 1.0f, 60);
+    if (df.sfx == 3 && heavy && sZombGib.ok()) at(sZombGib, e.body.pos, 0.9f, 50);   // SoundGib
+    xp += df.xp;
+    drop(lvl, e);
+}
+
 void Game::damageEnemy(Level& lvl, int i, float dmg, const float* at3, bool heavy) {
     Enemy& e = enemies[i];
     lvlGore = &lvl;
-    if (e.state == 4) return;
+    if (e.state == 4 || (defs[e.def].sfx == 1 && e.hp <= 0.f)) return;
     e.hp -= dmg; e.flash = 1; hitMark = 0.15f;
     if (at3 && lastEye[2] > -1e8f) {   // направление выстрела — для толчка трупа
         float d[3] = {at3[0] - lastEye[0], at3[1] - lastEye[1], at3[2] - lastEye[2]};
@@ -1027,22 +1182,27 @@ void Game::damageEnemy(Level& lvl, int i, float dmg, const float* at3, bool heav
             gore(lvl, at3, gd, cutHit ? 1 : 0);
         } else oilHit(lvl, e, at3);
     }
+    // Frozen robots can still take damage. Do not replace their animation,
+    // interrupt a scripted plan or reset AI timers on a non-fatal hit.
+    if (e.empLeft > 0.f && e.hp > 0.f) {
+        if (df.sfx == 1) stepGorilla(lvl, e, 0.f);
+        return;
+    }
+    if (e.hp <= 0.f) { e.empLeft = 0.f; e.empWake = false; }
+    if (df.neutral) {
+        if (e.hp <= 0.f) finishEnemy(lvl, e, dmg, heavy);
+        else {
+            if (e.hurtT > .3f) at(voice(df.sfx, 2), e.body.pos, .68f, 28);
+            e.hurtT = 0.f; e.state = 3; e.st = 0.f;
+            setAnim(e, df.hit, false);
+        }
+        return;
+    }
     if (e.state == 0) { e.state = 1; e.st = 0; setAnim(e, df.run, true); at(voice(df.sfx, 0), e.body.pos, 0.8f); }
+    if (df.sfx == 1) stepGorilla(lvl, e, 0.f);
     if (e.hp <= 0) {
-        e.state = 4; e.st = 0; kills++;
-        if (e.spawnEnt >= 0) worldEv.push_back({e.spawnEnt, "\x01"});
-        if (df.sfx == 3) {   // зомби: лужа крови; разрез или сильный удар — тело рвётся на части
-            float o[3] = {e.body.pos[0], e.body.pos[1], e.body.pos[2] + 0.6f}, dn[3] = {0, 0, -1}, t;
-            if (lvl.col.raycast(o, dn, 3.f, t)) { float hp[3] = {o[0], o[1], o[2] - t}; addDecal(hp, lvl.col.hitN, frnd(1.2f, 1.8f), 20 + rand() % 2, 1.f); }
-            e.gib = cutHit ? 1 : (dmg >= 65.f ? 2 : 0);
-        } else oilPool(lvl, e.body.pos, df.sfx == 1 ? 3.f : 1.6f);
-        startRagdoll(e);
-        if (!e.rag) setAnim(e, frand() < 0.5f ? df.death1 : df.death2, false);
-        if (df.suicide) e.boomAt = 0.05f + frand() * 0.1f;   // LotsADamage: взрыв через 0.05–0.15 с
-        else at(voice(df.sfx, 3), e.body.pos, 1.0f, 60);
-        if (df.sfx == 3 && heavy && sZombGib.ok()) at(sZombGib, e.body.pos, 0.9f, 50);   // SoundGib
-        xp += df.xp;
-        drop(lvl, e);
+        if (df.sfx != 1) finishEnemy(lvl, e, dmg, heavy);
+        else if (e.state != 4) { e.state = 3; e.st = 0.f; setAnim(e, df.hit, false); }
     } else if ((e.hurtT = 0, true) && e.state != 2 && e.state != 5 && e.state != 6 &&
                e.state != 7 && df.radius <= 0.5f && frand() < (heavy ? 0.72f : 0.28f)) {
         // Мелкие противники иногда переживают тяжёлое попадание: сбиваются с ног,
@@ -1163,6 +1323,7 @@ void Game::startRagdoll(Enemy& e) {
         if (cb >= 0 && cb < (int)world.size() / 16) { const float* W = &world[16 * cb]; for (int q = 0; q < 3; q++) ctr[q] = M[q] * W[12] + M[4 + q] * W[13] + M[8 + q] * W[14] + M[12 + q]; }
         for (size_t i = 0; i < m.pieces.size(); i++) {
             const auto& sb = m.subs[m.pieces[i].sub];
+            if (!sb.debris || !GorillaDamage::visible(sb.part, e.gorilla.detached)) continue;
             const float* B = &pal[16 * std::min<int>(sb.bone, (int)pal.size() / 16 - 1)];
             float lc[3], wc[3];
             for (int q = 0; q < 3; q++) lc[q] = B[q] * sb.c[0] + B[4 + q] * sb.c[1] + B[8 + q] * sb.c[2] + B[12 + q];
@@ -1178,7 +1339,7 @@ void Game::startRagdoll(Enemy& e) {
             for (int q = 0; q < 3; q++) d->w.push_back((frand() - 0.5f) * 24.f);
             d->rest.push_back(0);
         }
-        e.deb = d;
+        if (!d->idx.empty()) { d->previous = e.deb; e.deb = d; }
         for (int q = 0; q < 4; q++) { float n[3] = {frand() - 0.5f, frand() - 0.5f, 0.8f}; spawnImpact(ctr, n, false, true); }
         glow(ctr, 1.6f, 1.8f, 1.2f, 0.6f, 0.25f, 2.f);
         r->impulse(dir, 1.5f, 1.5f);
@@ -1693,8 +1854,11 @@ static void rotAxis(const float* w, float dt, float* R) {   // R = Rot(w*dt) * R
     memcpy(R, r, sizeof r);
 }
 
+#include "emp.inc"
+
 void Game::setPhysics(const std::vector<PhysInfo>& v, Level& lvl) {
     phys.clear();
+    empBarrels.clear(); empWaves.clear(); empHits.clear();
     int pinnedN = 0, hung = 0;
     for (auto& pi : v) {
         PhysObj o; o.inst = pi.inst;
@@ -1714,6 +1878,12 @@ void Game::setPhysics(const std::vector<PhysInfo>& v, Level& lvl) {
         o.bE = pi.bE; o.bRE = pi.bRE; o.bP = pi.bP; o.bRP = pi.bRP; o.bF = pi.bF; o.snd = pi.snd;
         if (o.bE <= 0 && o.bP <= 0 && !pi.elec) o.cdRatio = 1000.f;   // без Force — не горит, просто ломается при HP <= 0
         o.elec = pi.elec; o.elecR = pi.elecR; o.elecDps = pi.elecDps; o.elecDelay = pi.elecDelay; o.elecRays = pi.elecRays;
+        if (pi.emp) {
+            o.empIndex = (int)empBarrels.size();
+            empBarrels.push_back(pi);
+            o.explosive = true;
+            o.elec = false; o.bE = o.bP = o.bF = 0.f; o.cdRatio = 1000.f;
+        }
         // крупное (колонны, генераторы, щиты, вывески) стоит на месте, пока цело: в Havok такие тела не сдвинуть выстрелом
         if (!o.pinned && (o.hz > 1.0f || o.r > 0.95f || o.elec)) { o.pinned = true; }
         if (!o.pinned) {   // висит в воздухе (на стене, под потолком) — в оригинале держится на месте, пока цел
@@ -1723,6 +1893,16 @@ void Game::setPhysics(const std::vector<PhysInfo>& v, Level& lvl) {
         // форма модели, а не её габарит: у кабелей, куч мусора, поддонов коробка по габаритам — невидимая стена
         if (o.pinned && !lvl.instNoSolid(o.inst)) { o.box = lvl.col.addBox(pi.m, mn, mx); lvl.col.setBoxMesh(o.box, lvl.instColTris(o.inst), pi.m); pinnedN++; }
         phys.push_back(o);
+    }
+    if (!empBarrels.empty()) {
+        if ((mix || std::getenv("HR_SMOKE")) && !sEmp.ok()) {
+            lib.open(*arch, {"dlc1_comp"});
+            sEmp.v = lib.group("dlc1_comp", "emp_barrel_explosion");
+        }
+        const Pcm* clip = sEmp.ok() ? sEmp.v.front() : nullptr;
+        LOGI("EMP: %zu barrels, audio %d, emp_barrel_explosion frames=%zu Hz=%d channels=%d mixer=%d",
+             empBarrels.size(), (int)sEmp.ok(), clip ? clip->frames() : size_t(0),
+             clip ? clip->rate : 0, clip ? clip->ch : 0, (int)(mix != nullptr));
     }
     LOGI("physics: закреплено %d (висят %d)", pinnedN, hung);
     LOGI("physics: с Force %d, электрических %d", (int)std::count_if(phys.begin(), phys.end(), [](const PhysObj& o) { return o.bE > 0 || o.bP > 0; }), (int)std::count_if(phys.begin(), phys.end(), [](const PhysObj& o) { return o.elec; }));
@@ -1812,6 +1992,7 @@ void Game::explodePhys(Level& lvl, int i) {
     dropChildBlockers(lvl, o.ent);
     if (rainOn) rainMap.clear();
     o.elecT = -1;
+    if (o.empIndex >= 0) { detonateEmp(o); return; }
     bool blast = o.bE > 0 || o.bP > 0;
     // звук: SoundExplode / SoundBreak шаблона
     const Sfx* sx = o.snd == 1 ? &sDebris : o.snd == 2 ? &sElExpl : o.snd == 3 ? &sFanExpl : o.snd == 4 || o.snd == 5 ? &sCrash : &snd.explRocket;
@@ -2074,6 +2255,22 @@ float Game::rainGround(const Level& lvl, float x, float y) {
     return gz;
 }
 
+bool Game::rainExposed(const Level& lvl, const float* cam) {
+    if (!rainEnabled() || !cam || !(cam[2] < rainTop) || !std::isfinite(cam[0]) || !std::isfinite(cam[1])) return false;
+    if (rainFine != fxHigh) { rainFine = fxHigh; rainMap.clear(); }
+    // Sample the drop cache in a cross. A single narrow ledge or a missed
+    // roof triangle should not switch the whole screen between wet and dry.
+    const float cell = rainFine ? .5f : 1.f;
+    constexpr int offsets[5][2] = {{0,0},{1,0},{-1,0},{0,1},{0,-1}};
+    int clear = 0, covered = 0;
+    for (const auto& a : offsets) {
+        float z = rainGround(lvl, cam[0] + a[0]*cell, cam[1] + a[1]*cell);
+        if (z < cam[2]) ++clear; else ++covered;
+        if (clear == 3 || covered == 3) break;
+    }
+    return clear >= 3;
+}
+
 void Game::updateRain(const Level& lvl, const float* eye, float dt) {
     if (!rainOn) return;
     if (!rainTex && arch) { rainTex = loadTex(*arch, "rain_1x16"); splashTex = loadTex(*arch, "rain_splash"); }
@@ -2232,7 +2429,7 @@ void Game::fxQuad(const float* c, const float* ax, const float* ay, GLuint tex, 
 }
 
 void Game::drawWorldFx(const float* VP, const float* cam, const float* R, const float* U) {
-    if (!fxProg || (projs.empty() && tracers.empty() && parts.empty() && decals.empty() && eshots.empty() && !wld && arcs.empty() && !rainOn)) return;
+    if (!fxProg || (projs.empty() && tracers.empty() && parts.empty() && decals.empty() && eshots.empty() && !wld && arcs.empty() && empWaves.empty() && !rainOn)) return;
     glUseProgram(fxProg);
     glUniformMatrix4fv(fxMVP, 1, GL_FALSE, VP);
     glActiveTexture(GL_TEXTURE0);
@@ -2289,6 +2486,7 @@ void Game::drawWorldFx(const float* VP, const float* cam, const float* R, const 
         }
     }
     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    if (!empWaves.empty()) drawEmpWaves();
     drawBeams(cam, R, U);
     auto bill = [&](const float* c, float h, float rot, GLuint tex, float r, float g, float b, float a) {
         float cr = cosf(rot) * h, sr = sinf(rot) * h, ax[3], ay[3];
@@ -2602,7 +2800,11 @@ void Game::spawnExplosion(const Collision& col, const float* p, float radius, bo
 }
 
 void Game::startLevel(const std::vector<SpawnInfo>& spawns, const std::vector<PickupInfo>& items, const std::vector<PickupInfo>& drops) {
-    enemies.clear(); eshots.clear();
+    enemies.clear(); eshots.clear(); escapes.clear();
+    empBarrels.clear(); empWaves.clear(); empHits.clear();
+#ifdef HR_PC
+    empTest = {};
+#endif
     phys.clear();
     tracers.clear(); dlights.clear(); bloodT = 0; dmgDirT = 0; recoil = 0;
     parts.clear(); decals.clear(); decalNext = 0; vibMs = vibAmp = 0;
@@ -2616,7 +2818,7 @@ void Game::startLevel(const std::vector<SpawnInfo>& spawns, const std::vector<Pi
     for (auto& it : drops) { Pickup p; p.info = it; p.active = false; pickups.push_back(p); }
     spawnDefs = spawns; worldEv.clear();
     for (auto& s : spawns) if (s.ent < 0) addEnemy(s, s.pos, -1, false);   // остальные — когда World включит их точку
-    total = (int)enemies.size();
+    total = (int)std::count_if(enemies.begin(), enemies.end(), [&](const Enemy& e) { return !defs[e.def].neutral; });
     LOGI("enemies: %d of %zu spawn points; pickups %zu, drop pool %zu", total, spawns.size(), items.size(), drops.size());
 }
 
@@ -2656,6 +2858,7 @@ void Game::drop(Level& lvl, const Enemy& e) {
 }
 
 bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, const float* fwd, bool fire, float dt) {
+    if (!escapes.empty() && dt > 0.f) updateEscapes(dt);
     if (!stations.empty()) updateStations(eye,dt);
     for (int k = 0; k < 3; k++) flashlightPos[k] = eye[k] + fwd[k] * 0.38f;
     memcpy(lastPl, pl.pos, 12);
@@ -2804,6 +3007,7 @@ bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, c
     syncProjMeshes(dt);
     updatePhysics(lvl, pl, dt);
     updateElectric(lvl, dt);
+    if (!empHits.empty() || !empWaves.empty()) updateEmp(lvl, dt);
     {   // отладка: setprop debug.hr.pick 1 — что под прицелом (модель, матрица)
         static float pt = 0; char pv[PROP_VALUE_MAX] = {0};
         if ((pt += dt) > 1.5f && __system_property_get("debug.hr.pick", pv) > 0 && pv[0] == '1') {
@@ -2929,7 +3133,7 @@ bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, c
         });
         for (auto& e : enemies) {
             if (fight) break;
-            if (e.state == 0 || e.state == 4 || e.gone || e.hp <= 0.f) continue;
+            if (e.state == 0 || e.state == 4 || e.gone || e.hp <= 0.f || defs[e.def].neutral) continue;
             float dx = e.body.pos[0] - eye[0], dy = e.body.pos[1] - eye[1], dz = e.body.pos[2] - eye[2];
             if (dx * dx + dy * dy + dz * dz < 45.f * 45.f) { fight = true; break; }
         }
@@ -2942,41 +3146,58 @@ bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, c
     bool justFired = lastShot <= dt * 1.01f;
     for (auto& e : enemies) {
         const EnemyDef& df = defs[e.def];
-        e.st += dt; e.animT += dt;
-        e.dodgeCd -= dt; e.specCd -= dt; e.tauntCd -= dt; e.hurtT += dt;
+        const bool frozen = e.empLeft > 0.f && frozenByEmp(e, dt);
+        if (!frozen) {
+            e.st += dt; e.animT += dt;
+            e.dodgeCd -= dt; e.specCd -= dt; e.tauntCd -= dt; e.hurtT += dt;
+        }
         e.flash = std::max(0.f, e.flash - dt * 6);
         float dx = pl.pos[0] - e.body.pos[0], dy = pl.pos[1] - e.body.pos[1], dz = pl.pos[2] - e.body.pos[2];
         float dist = sqrtf(dx * dx + dy * dy + dz * dz);
         float hd = sqrtf(dx * dx + dy * dy);
         float zero[2] = {0, 0};
-        if (df.fly) { updateFlyer(lvl, e, df, eye, dt); continue; }
-        // спящие и мёртвые после приземления не двигаются — физику для них не считаем
-        if (e.state == 4) {
-            if (e.deb && e.deb->t < 25.f) {   // обломки: полёт, вращение, удары о пол и стены
-                Enemy::Debris& D = *e.deb;
+        if (df.fly) { if (!frozen) updateFlyer(lvl, e, df, eye, dt); continue; }
+        if (df.sfx == 1 && e.state != 4 && e.gorilla.stage != GorillaDamage::None && dt > 0.f)
+            stepGorilla(lvl, e, dt);
+        // Separate batches for the plate, arm and final fragments. Each keeps
+        // its own pose, even when the actor changes animation or dies.
+        for (auto* batch = e.deb.get(); batch; batch = batch->previous.get()) {
+            if (batch->t < 25.f && dt > 0.f) {
+                Enemy::Debris& D = *batch;
                 D.t += dt;
-                for (size_t i = 0; i < D.idx.size(); i++) {
+                for (size_t i = 0; i < D.rest.size(); i++) {
                     if (D.rest[i]) continue;
                     float* p = &D.pos[3 * i]; float* v = &D.vel[3 * i]; float* w = &D.w[3 * i];
                     v[2] -= 14.f * dt;
                     for (int q = 0; q < 3; q++) p[q] += v[q] * dt;
                     float c[3] = {p[0], p[1], p[2]}, n[3];
-                    if (col.pushSphere(c, 0.08f, n)) {
+                    if (col.pushSphere(c, D.radius, n)) {
                         float vn = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
                         if (vn < 0) for (int q = 0; q < 3; q++) v[q] -= 1.4f * vn * n[q];
                         memcpy(p, c, 12);
                     }
                     float gz, gn;
-                    if (v[2] <= 0 && col.groundBelow(p[0], p[1], p[2] + 0.3f, p[2] - 0.5f, gz, gn) && p[2] <= gz + 0.04f) {
-                        p[2] = gz + 0.04f;
+                    if (v[2] <= 0 && col.groundBelow(p[0], p[1], p[2] + 0.3f, p[2] - 0.5f, gz, gn) && p[2] <= gz + D.radius * .5f) {
+                        p[2] = gz + D.radius * .5f;
                         if (v[2] < -2.5f) { v[2] = -v[2] * 0.3f; for (int q = 0; q < 3; q++) w[q] *= 0.6f; if (frand() < 0.15f) at(snd.impactWall, p, 0.2f, 20); }
                         else v[2] = 0;
                         v[0] *= 0.85f; v[1] *= 0.85f;
                         if (fabsf(v[0]) + fabsf(v[1]) + fabsf(v[2]) < 0.3f) D.rest[i] = 1;
                     }
                     rotAxis(w, dt, &D.R[9 * i]);
+#ifdef HR_PC
+                    if (e.gorillaPreview && D.rest.size() == 1 && D.t >= .21f && D.t - dt < .21f)
+                        LOGI("gorilla preview: %zu meshes, offset after %.2fs = (%.2f %.2f %.2f)", D.idx.size(), D.t, p[0]-D.c0[0], p[1]-D.c0[1], p[2]-D.c0[2]);
+#endif
                 }
             }
+        }
+        if (frozen) continue; // detached pieces keep falling while the robot is disabled
+#ifdef HR_PC
+        if (e.gorillaPreview && e.state != 4) continue;
+#endif
+        if (e.hp <= 0.f && df.sfx == 1 && e.state != 4) continue;
+        if (e.state == 4) {
             if (e.rag) {
                 e.rag->update(col, dt, models[e.model]->sk);
                 e.body.pos[0] = e.rag->c[0]; e.body.pos[1] = e.rag->c[1]; e.body.pos[2] = e.rag->c[2] - 0.5f;
@@ -2994,6 +3215,10 @@ bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, c
                 e.rag.reset(); e.body.vel[0] = e.body.vel[1] = e.body.vel[2] = 0;
                 e.state = 1; e.st = 0; setAnim(e, df.run, true);
             }
+            continue;
+        }
+        if (df.neutral) {
+            updateConcreteMixer(e, col, pl.pos, dist, dt);
             continue;
         }
         // видимость: луч от глаз врага до глаз игрока, раз в 0.25 с
@@ -3201,7 +3426,7 @@ bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, c
     updateEnemyShots(lvl, pl, dt);
     // враги не заходят внутрь игрока и друг в друга
     for (auto& e : enemies) {
-        if (e.state == 4 || e.state == 0) continue;
+        if (e.state == 4 || e.state == 0 || e.empLeft > 0.f) continue;
         float minD = defs[e.def].radius + Player::radius + 0.15f;
         float dx = e.body.pos[0] - pl.pos[0], dy = e.body.pos[1] - pl.pos[1];
         float d = sqrtf(dx * dx + dy * dy);
@@ -3249,7 +3474,7 @@ bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, c
     {   // для журнала: ближайший враг и сколько бодрствует
         float best = 1e9f, bear = 0, bz = 0; int awake = 0; const char* nearName = "-";
         for (auto& e : enemies) {
-            if (e.state == 4) continue;
+            if (e.state == 4 || defs[e.def].neutral) continue;
             if (e.state > 0) awake++;
             float dx = e.body.pos[0] - pl.pos[0], dy = e.body.pos[1] - pl.pos[1];
             float d = sqrtf(dx * dx + dy * dy);
@@ -3275,7 +3500,85 @@ static void enemyMatrix(const Enemy& e, float* m, float tilt) {
     memcpy(m, r, 64);
 }
 
+void Game::prepareTerminalAudio(int language) {
+    auto& t = terminalAudio;
+    if (!mix || !arch || t.language == language) return;
+    if (t.language < 0) {
+        lib.open(*arch, {"gui_sfx_comp"});
+        auto cue = [&](const char* name) { return lib.get("gui_sfx_comp", std::string("up_machine_")+name+".L"); };
+        t.ui[(int)TerminalCue::Enter] = cue("movein");
+        t.ui[(int)TerminalCue::Hover] = cue("big_button_hover");
+        t.ui[(int)TerminalCue::Accepted] = cue("upgrade_bought");
+        t.ui[(int)TerminalCue::Denied] = cue("big_button_locked");
+        t.ui[(int)TerminalCue::Leave] = cue("moveout");
+        t.idle = cue("idle_door1");
+        t.doors[0] = cue("door_open");
+        t.doors[1] = cue("door_close");
+        for (int i=0; i<4; ++i)
+            t.options[i] = lib.get("gui_sfx","up_machine_option"+std::to_string(i+1)+".L");
+    }
+    // Keep only the three decoded lines. The rest of the 5–7 MB VO bank is unrelated.
+    stopTerminalSpeech();
+    t.language = language;
+    for (auto& line : t.lines) line = Pcm{};
+    const char* names[] = {"welcome_to_upgrade_terminal","good_choice_the_1","thank_you_for_using_upgrade_t"};
+    int voices = 0;
+    for (int lang=language ? 1 : 0; lang<2 && voices<3; ++lang) {
+        const std::string path = lang ? "en/placeablevo" : "ru/placeablevo";
+        if (!arch->has("data/sound/"+path+".fsb")) continue;
+        SoundLib bank;
+        bank.open(*arch, {path});
+        for (int i=0; i<3; ++i) if (t.lines[i].s.empty()) {
+            const Pcm* clip = bank.get(path,names[i]);
+            if (clip && clip->rate>0 && clip->frames()) { t.lines[i] = *clip; ++voices; }
+        }
+    }
+    int effects = t.idle ? 1 : 0;
+    for (const Pcm* p : t.ui) effects += p != nullptr;
+    for (const Pcm* p : t.doors) effects += p != nullptr;
+    for (const Pcm* p : t.options) effects += p != nullptr;
+    LOGI("terminal: audio %d/12 effects, %d/3 lines (%s)", effects,voices,language ? "en" : "ru");
+}
+
+void Game::stopTerminalSpeech() {
+    if (mix && terminalAudio.speech) mix->stopVoice(terminalAudio.speech,0.f);
+    terminalAudio.speech = 0;
+}
+
+void Game::stopTerminalAudio() {
+    auto& t = terminalAudio;
+    stopTerminalSpeech();
+    if (mix) for (int id : {t.hum,t.effect,t.door,t.option}) if (id) mix->stopVoice(id,0.f);
+    t.hum = t.effect = t.door = t.option = 0;
+    t.open = false;
+}
+
+void Game::terminalCue(TerminalCue cue, bool allowSpeech) {
+    if (!mix) return;
+    auto& t = terminalAudio;
+    if (cue == TerminalCue::Enter) {
+        if (t.open) return;
+        t.open = true;
+        t.hum = mix->play(t.idle,.22f,0,true);
+    } else if (!t.open) return;
+    if (cue == TerminalCue::Leave) {
+        t.open = false;
+        mix->stopVoice(t.hum);
+        t.hum = 0;
+    }
+    // One UI voice per station, even while the cursor sweeps many choices.
+    mix->stopVoice(t.effect);
+    t.effect = mix->play(t.ui[(int)cue],cue == TerminalCue::Hover ? .38f : .63f);
+    const int line = cue == TerminalCue::Enter ? 0 : cue == TerminalCue::Accepted ? 1 :
+                     cue == TerminalCue::Leave ? 2 : -1;
+    if (line < 0) return;
+    stopTerminalSpeech();
+    // Never use the reserved narration slot for the terminal.
+    if (allowSpeech && !t.lines[line].s.empty()) t.speech = mix->play(&t.lines[line],.77f);
+}
+
 void Game::setSkinProps(const Archives& A, const std::vector<SkinPropInfo>& v, Level& level) {
+    stopTerminalAudio();
     skinProps.clear();
     stations.clear(); terminalAction = 0; terminalEnt = -1; lastStationTick = 0;
     int ok = 0;
@@ -3353,6 +3656,14 @@ void Game::updateStations(const float* eye, float dt) {
         auto play = [&](int state) {
             s.state = state; s.elapsed = 0;
             const Clip* clip = s.clips[state];
+            auto& audio = terminalAudio;
+            if (mix && (state == Station::Opening || state == Station::Closing)) {
+                mix->stopVoice(audio.door);
+                audio.door = mix->play3d(audio.doors[state == Station::Closing],p.m+12,.58f,15.f);
+            } else if (mix && selected && state >= Station::Option1 && state <= Station::Option4) {
+                mix->stopVoice(audio.option);
+                audio.option = mix->play(audio.options[state-Station::Option1],.32f);
+            }
             if (state != Station::Closed) LOGI("terminal: ent=%d anim=%s",p.ent,clip ? clip->name.c_str() : "missing");
         };
         if (selected && action>=1 && action<=4) s.pending = Station::Option1 + action - 1;
@@ -3401,10 +3712,20 @@ void Game::drawSkinProps(const float* cam, const float planes[6][4]) {
 }
 
 void Game::draw(const Archives& A, const float* VP, const float* cam, const float* fog, float fogD, float fogM, const float planes[6][4]) {
-    if (enemies.empty() && landT < 0 && skinProps.empty()) return;
+    if (enemies.empty() && escapes.empty() && landT < 0 && skinProps.empty()) return;
     rend.begin(VP, cam, fog, fogD, fogM);
     rend.origin[0] = rend.origin[1] = rend.origin[2] = 0; rend.unlit = false;
     drawSkinProps(cam, planes);
+    // The pinned scene moves its bones up to 25 m away from the origin.
+    // Do not cull this one actor against the bounds of its spawn point.
+    for (const auto& a : escapes) {
+        SkinnedModel& model = *models[10];
+        a.clip->sample(a.elapsed, a.path >= 0, model.sk, pose);
+        skinPalette(model.sk, pose, world, pal);
+        float c = cosf(a.angle), s = sinf(a.angle);
+        float m[16] = {c,s,0,0,-s,c,0,0,0,0,1,0,a.pos[0],a.pos[1],a.pos[2],1};
+        rend.draw(model, m, pal, 0.f);
+    }
     if (false && landT >= 0 && landClip) {   // тело героя при жёстком приземлении (отключено: руки выходили перевёрнутыми)
         float C[16], G[16]; landPose(landT, C, G);
         float r[2] = {landF[1], -landF[0]};
@@ -3422,20 +3743,21 @@ void Game::draw(const Archives& A, const float* VP, const float* cam, const floa
         float dx = c[0] - cam[0], dy = c[1] - cam[1];
         if (!vis || dx * dx + dy * dy > 90.f * 90.f) continue;
         SkinnedModel& m = *models[e.model];
+        for (auto* batch = e.deb.get(); batch; batch = batch->previous.get()) {
+            Enemy::Debris& D = *batch;
+            static std::vector<float> mats; mats.resize(16 * D.idx.size());
+            for (size_t i = 0; i < D.idx.size(); i++) {
+                size_t j = D.rest.size() == 1 ? 0 : i;
+                const float* Rr = &D.R[9 * j]; const float* p = &D.pos[3 * j]; const float* c0 = &D.c0[3 * j];
+                float A[16] = {Rr[0], Rr[1], Rr[2], 0, Rr[3], Rr[4], Rr[5], 0, Rr[6], Rr[7], Rr[8], 0, 0, 0, 0, 1};
+                for (int q = 0; q < 3; q++) A[12 + q] = p[q] - (Rr[q] * c0[0] + Rr[3 + q] * c0[1] + Rr[6 + q] * c0[2]);
+                mat4Mul(A, D.M0, &mats[16 * i]);
+            }
+            rend.drawPieces(m, D.pal, mats.data(), D.idx.data(), (int)D.idx.size());
+        }
         if (e.rag) {
             float M[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, e.rag->c[0], e.rag->c[1], e.rag->c[2], 1};
-            rend.draw(m, M, e.rag->pal, e.flash * 0.6f, (bool)e.deb, e.splitVao);
-            if (e.deb) {   // обломки: X = T(pos) R T(-c0) M0
-                Enemy::Debris& D = *e.deb;
-                static std::vector<float> mats; mats.resize(16 * D.idx.size());
-                for (size_t i = 0; i < D.idx.size(); i++) {
-                    const float* Rr = &D.R[9 * i]; const float* p = &D.pos[3 * i]; const float* c0 = &D.c0[3 * i];
-                    float A[16] = {Rr[0], Rr[1], Rr[2], 0, Rr[3], Rr[4], Rr[5], 0, Rr[6], Rr[7], Rr[8], 0, 0, 0, 0, 1};
-                    for (int q = 0; q < 3; q++) A[12 + q] = p[q] - (Rr[q] * c0[0] + Rr[3 + q] * c0[1] + Rr[6 + q] * c0[2]);
-                    mat4Mul(A, D.M0, &mats[16 * i]);
-                }
-                rend.drawPieces(m, D.pal, mats.data(), D.idx.data(), (int)D.idx.size());
-            }
+            rend.draw(m, M, e.rag->pal, e.flash * 0.6f, (bool)e.deb, e.splitVao, e.gorilla.detached);
             continue;
         }
         if (e.clip) e.clip->sample(e.animT, e.loop, m.sk, pose); else pose = m.sk.ref;
@@ -3443,11 +3765,11 @@ void Game::draw(const Archives& A, const float* VP, const float* cam, const floa
         float tilt = e.state == 4 && !df.death1 ? std::min(1.45f, e.st * e.st * 4.f) : 0.f;
         float M[16]; enemyMatrix(e, M, tilt);
         if (df.fly) M[14] += 2.6f;   // меш levi висит под корнем (кости -3.4..+0.7 м): поднять, чтобы тело было в pos..pos+height
-        rend.draw(m, M, pal, e.flash * 0.6f);
+        rend.draw(m, M, pal, e.flash * 0.6f, false, 0, e.gorilla.detached);
         if (curGun == 1 && modes[1][curMode[1]].kind == 9 && e.state != 4) {   // plasma xray: враг виден сквозь стены
             GLint df0 = GL_LESS; glGetIntegerv(GL_DEPTH_FUNC, &df0);
             glDepthFunc(GL_GREATER); glDepthMask(GL_FALSE);
-            rend.draw(m, M, pal, 1.f);
+            rend.draw(m, M, pal, 1.f, false, 0, e.gorilla.detached);
             glDepthFunc(df0); glDepthMask(GL_TRUE);
         }
     }
@@ -3594,6 +3916,7 @@ void Game::drawWeapon(const Archives& A, float aspect, const float* eye, const f
 }
 
 void Game::destroy() {
+    stopTerminalAudio();
     cmusic.stop();
     if (arcCore) { glDeleteTextures(1, &arcCore); arcCore = 0; }
     for (GLuint& t : fxTex) if (t) { glDeleteTextures(1, &t); t = 0; }
@@ -3620,11 +3943,83 @@ void Game::destroy() {
     enemies.clear(); defs.clear(); pickups.clear();
 }
 
+void Game::loadConcreteMixer(SkinnedModel& model) {
+    if (!arch || model.vao || !model.error.empty()) return;
+    if (!model.load(*arch, "data/characters/misc/concrete_mixer/concrete_mixer")) {
+        LOGI("concrete_mixer: %s", model.error.c_str());
+        return;
+    }
+    // The base version contains all nine opaque meshes. load() already omits xray.
+    if (mix || std::getenv("HR_SMOKE")) {
+        const char* bank = "character_concretemixer";
+        lib.open(*arch, {bank});
+        snd.mixerWake.v = lib.group(bank, "character_concretemixer_servo");
+        snd.mixerPain.v = lib.group(bank, "character_concretemixer_pain_");
+        snd.mixerDeath.v = lib.group(bank, "character_concretemixer_destr");
+        snd.mixerStep.v = lib.group(bank, "character_concretemixer_step_");
+    }
+    LOGI("concrete_mixer: %zu bones, %zu opaque groups, audio %d, samples=%zu mixer=%d",
+         model.sk.names.size(), model.groups.size(), (int)snd.mixerStep.ok(),
+         snd.mixerStep.v.size()+snd.mixerPain.v.size()+snd.mixerWake.v.size()+snd.mixerDeath.v.size(), (int)(mix != nullptr));
+}
+
+void Game::updateConcreteMixer(Enemy& e, const Collision& col, const float* player, float distance, float dt) {
+    if (dt <= 0.f) return;
+    const auto& df = defs[e.def];
+    float move[2] = {};
+    if (e.state == 0) { // concrete_mixer.ai: sleeps until WakeUp or OnHit
+        if (!e.body.onGround && e.st < 3.f) e.body.update(col, dt, move, false, false);
+        return;
+    }
+    if (e.state == 3 && e.st < std::min(.55f, clipLen(e.clip))) {
+        e.body.update(col, dt, move, false, false);
+        return;
+    }
+    e.state = 1;
+    const bool fleeing = e.hurtT < 6.f && distance < 30.f;
+    if (fleeing) {
+        auto p = e.body.pos;
+        const float dx = p[0] - player[0], dy = p[1] - player[1];
+        const float away = dx*dx + dy*dy > .01f ? atan2f(dy, dx) : e.yaw;
+        if ((e.avoidT -= dt) <= 0.f) {
+            // Prefer a clear route away from the player. Avoid blindly stepping
+            // off a ledge when the straight route is blocked.
+            e.avoidT = .15f;
+            e.avoidA = 0.f; e.direct = false;
+            const float from[3] = {p[0], p[1], p[2] + .65f};
+            for (float a : {0.f, .65f, -.65f, 1.28f, -1.28f}) {
+                float ang = away + a * e.sideSign;
+                float dir[3] = {cosf(ang), sinf(ang), 0.f}, t, z, nz;
+                if (col.raycast(from, dir, 1.6f, t)) continue;
+                if (!col.groundBelow(p[0] + dir[0]*1.3f, p[1] + dir[1]*1.3f, p[2] + .55f, p[2] - .8f, z, nz)) continue;
+                e.avoidA = a * e.sideSign; e.direct = true; break;
+            }
+        }
+        float facing = away + e.avoidA;
+        e.yaw += std::clamp(angDiff(facing, e.yaw), -7.f*dt, 7.f*dt);
+        if (e.direct) { move[0] = cosf(facing); move[1] = sinf(facing); }
+    }
+    bool running = fleeing && e.direct;
+    const char* clip = running ? df.run : fleeing ? "scared_idle" : "mixing_idle";
+    if (!e.anim || strcmp(e.anim, clip) != 0) setAnim(e, clip, true);
+    e.body.update(col, dt, move, false, false);
+    if (running && e.body.onGround && (e.stepT -= dt) <= 0.f) {
+        e.stepT = .25f; at(voice(df.sfx, 4), e.body.pos, .35f, 24);
+    }
+}
+
 bool Game::addEnemy(const SpawnInfo& s, const float* pos, int spawnEnt, bool awake) {
         const std::string& c = s.chain;
+        if (s.escape != SpawnInfo::None || c.compare(0, c.find('|'), "low3b_profesor") == 0) return false;
         int d = -1;
         auto has = [&](const char* k) { return c.find(k) != std::string::npos; };
-        if (has("boss") || has("dead_") || has("remains") || has("civilian") || has("gunship") || has("carrier")) d = -1;
+        // Two ordinary DLC wave templates contain the arena name. Match the
+        // complete leaf token, never remap an arbitrary boss by substring.
+        const auto end = c.find('|');
+        if (c.compare(0, end, "cyborg_boss_arena_1") == 0) d = 7; // extends dlc1_cyborg_light
+        else if (c.compare(0, end, "levi_rocket_boss") == 0) d = 14; // extends levi_fighter
+        else if (c.compare(0, end, "concrete_mixer") == 0) d = 15;
+        else if (has("boss") || has("dead_") || has("remains") || has("civilian") || has("gunship") || has("carrier")) d = -1;
         else if (has("levi_fighter")) d = 14;
         else if (has("levi")) d = has("levi_worker") ? -1 : 13;   // levi_gunner, dlc_levi, junkyard_levi...
         else if (has("bird_bomb")) d = 1;
@@ -3642,6 +4037,10 @@ bool Game::addEnemy(const SpawnInfo& s, const float* pos, int spawnEnt, bool awa
         else if (has("cyborg")) d = 7;
         else if (has("trooper") || has("grunt")) d = 11;
         else if (has("zombie")) d = 12;
+        if (d >= 0 && defs[d].neutral) {
+            loadConcreteMixer(*models[defs[d].model]);
+            awake = false; // activating the spawner is different from waking the robot
+        }
         if (d < 0 || !models[defs[d].model]->vao) { LOGI("spawn skipped: %s", c.c_str()); return false; }
         Enemy e; e.def = d; e.model = defs[d].model;
         if (d == 12) e.model = 11 + rand() % 3;
@@ -3654,7 +4053,8 @@ bool Game::addEnemy(const SpawnInfo& s, const float* pos, int spawnEnt, bool awa
         e.animT = frand() * 3;
         e.spawnEnt = spawnEnt;
         if (defs[d].fly) { e.orbit = frand() * 6.283f; e.orbitDir = frand() < 0.5f ? -1.f : 1.f; e.alt = 0.8f + frand() * 2.2f; }
-        if (awake) LOGI("world: враг %s у %.1f %.1f %.1f", defs[d].name, pos[0], pos[1], pos[2]);
+        if (defs[d].neutral) LOGI("world: neutral %s at %.1f %.1f %.1f, hp %.0f", defs[d].name, pos[0], pos[1], pos[2], e.hp);
+        else if (awake) LOGI("world: враг %s у %.1f %.1f %.1f", defs[d].name, pos[0], pos[1], pos[2]);
         if (awake) { e.state = 1; e.st = 0; setAnim(e, defs[d].run, true); }
         if (s.plan) buildPlan(e, *s.plan);
         if (awake && e.state == 1) at(voice(defs[d].sfx, 0), e.body.pos, 0.8f);
@@ -3662,18 +4062,80 @@ bool Game::addEnemy(const SpawnInfo& s, const float* pos, int spawnEnt, bool awa
         return true;
 }
 
+// low3b_profesor inherits the trooper mesh through police, but its two
+// enabled spawn points run a one-shot scene, never the trooper combat AI.
+bool Game::startEscape(const SpawnInfo& s) {
+    if (!wld || !arch || s.escape == SpawnInfo::Disabled || s.escape == SpawnInfo::None) return false;
+    if (models.size() <= 10 || !models[10]->vao) { LOGI("Novak: trooper mesh unavailable"); return false; }
+    for (const auto& a : escapes) if (a.source == s.ent) return false;
+    EscapeActor a;
+    a.source = s.ent;
+    const bool run = s.escape == SpawnInfo::Run;
+    const char* name = run ? "run" : "professor_escape_000";
+    a.clip = models[10]->clip(*arch, name);
+    if (!a.clip || a.clip->frames < 2) { LOGI("Novak: missing clip %s", name); return false; }
+    if (run) {
+        a.path = wld->named(s.escapePath);
+        if (!wld->pathAt(a.path, 0.f, a.pos)) { LOGI("Novak: missing path %s", s.escapePath.c_str()); return false; }
+        a.duration = wld->ents[a.path].T.back();
+        if (!(a.duration > 0.f)) return false;
+        float next[3];
+        if (wld->pathAt(a.path, .1f, next)) a.angle = atan2f(next[1]-a.pos[1], next[0]-a.pos[0]) + MODEL_YAW;
+        wld->call(a.path, "Activate()");
+    } else {
+        // profesor_anim pins the actor at the marker with a Z rotation of PI.
+        memcpy(a.pos, s.pos, sizeof a.pos);
+        a.angle = 3.14159265f;
+        a.duration = clipLen(a.clip);
+    }
+    escapes.push_back(a);
+    LOGI("Novak: scene %d path=%s clip=%s duration=%.2f start=(%.2f %.2f %.2f)",
+         a.source, s.escapePath.c_str(), name, a.duration, a.pos[0], a.pos[1], a.pos[2]);
+    return true;
+}
+
+void Game::updateEscapes(float dt) {
+    for (auto it = escapes.begin(); it != escapes.end();) {
+        auto& a = *it;
+        a.elapsed = std::min(a.duration, a.elapsed + dt);
+        if (a.path >= 0) {
+            float p[3];
+            if (!wld || !wld->pathAt(a.path, a.elapsed, p)) a.elapsed = a.duration;
+            else {
+                float x = p[0] - a.pos[0], y = p[1] - a.pos[1];
+                if (x*x + y*y > 1e-8f)
+                    a.angle += std::clamp(angDiff(atan2f(y, x) + MODEL_YAW, a.angle), -8.f*dt, 8.f*dt);
+                memcpy(a.pos, p, sizeof p);
+            }
+        }
+        if (a.elapsed + .0001f < a.duration) { ++it; continue; }
+        LOGI("Novak: scene %d finished after %.2fs at (%.2f %.2f %.2f)",
+             a.source, a.elapsed, a.pos[0], a.pos[1], a.pos[2]);
+        // DestroySelf releases the spawner's child without any kill, XP or loot.
+        if (a.source >= 0) worldEv.emplace_back(a.source, "\x01");
+        it = escapes.erase(it);
+    }
+}
+
 int Game::spawnFrom(int ent) {
-    int n = 0;
+    int n = 0, hostiles = 0;
     for (auto& s : spawnDefs) {
         if (s.ent != ent) continue;
+        if (s.escape != SpawnInfo::None) {
+            if (startEscape(s)) ++n;
+            continue;
+        }
         for (int k = 0; k < std::max(1, s.count); k++) {
             float p[3] = {s.pos[0], s.pos[1], s.pos[2]};
             if (k) { float a = k * 2.39996f, r = 0.9f * sqrtf((float)k); p[0] += cosf(a) * r; p[1] += sinf(a) * r; }
-            if (addEnemy(s, p, ent, true)) n++;
+            if (addEnemy(s, p, ent, true)) {
+                ++n;
+                if (!defs[enemies.back().def].neutral) ++hostiles;
+            }
         }
     }
-    total += n;
-    if (n) LOGI("world: появилось врагов %d", n);
+    total += hostiles;
+    if (hostiles) LOGI("world: появилось врагов %d", hostiles);
     return n;
 }
 
@@ -3862,9 +4324,21 @@ bool Game::planStep(Enemy& e, const EnemyDef& df, const Collision& col, const fl
     return true;
 }
 
+void Game::wakeEnemy(Enemy& e) {
+    if (e.empLeft > 0.f) { e.empWake = true; return; }
+    if (defs[e.def].neutral) {
+        e.state = 3; e.st = 0.f; e.hurtT = 0.f;
+        setAnim(e, "sleeping_awake", false);
+    } else if (e.plan && e.planI >= 0 && (*e.plan)[e.planI].kind == 2 && e.planPh == 1) {
+        const char* wa = clipAlias(e, "wake");
+        if (wa) { setAnim(e, wa, false); e.planPh = 2; e.st = 0; } else { planNext(e); e.state = 1; setAnim(e, defs[e.def].run, true); }
+    } else { e.planI = -1; e.state = 1; e.st = 0; setAnim(e, defs[e.def].run, true); }
+    at(voice(defs[e.def].sfx, 0), e.body.pos, 0.9f);
+}
+
 void Game::attachWorld(World* w, Level* l) {
     wld = w; curLvl = l;
-    if (!w) return;
+    if (!w) { stopTerminalAudio(); return; }
     w->spawnCall = [this](int ent) { return spawnFrom(ent); };
     w->shakeCall = [this](float amt, float dist, const float* p) {   // QPhysic.Shake: сила спадает к краю ShakeDistance
         float dx = lastPl[0] - p[0], dy = lastPl[1] - p[1], dz = lastPl[2] - p[2];
@@ -3874,11 +4348,7 @@ void Game::attachWorld(World* w, Level* l) {
     w->wakeCall = [this](int ent) {   // IterateChildren("wakeup") над точкой появления: разбудить её спящих
         for (auto& e : enemies) {
             if (e.spawnEnt != ent || e.state != 0 || e.hp <= 0) continue;
-            if (e.plan && e.planI >= 0 && (*e.plan)[e.planI].kind == 2 && e.planPh == 1) {
-                const char* wa = clipAlias(e, "wake");
-                if (wa) { setAnim(e, wa, false); e.planPh = 2; e.st = 0; } else { planNext(e); e.state = 1; setAnim(e, defs[e.def].run, true); }
-            } else { e.planI = -1; e.state = 1; e.st = 0; setAnim(e, defs[e.def].run, true); }
-            at(voice(defs[e.def].sfx, 0), e.body.pos, 0.9f);
+            wakeEnemy(e);
         }
     };
     w->physCall = [this](int i, const std::string& f, float arg) { physFunc(i, f, arg); };
@@ -3904,6 +4374,7 @@ void Game::attachWorld(World* w, Level* l) {
 void Game::physFunc(int i, const std::string& f, float arg) {
     if (i < 0 || i >= (int)phys.size() || !curLvl) return;
     PhysObj& o = phys[i];
+    if (f == "Fatboy_Detonate" && o.empIndex >= 0) { explodePhys(*curLvl, i); return; }
     if (f == "SetImmortal") o.immortal = arg > 0;
     else if (f == "Pin") {
         if (o.dead) return;
@@ -4258,7 +4729,7 @@ void Game::lockButtons(World& w) const {
         bool lk = false;
         if (E.active && !E.used && !E.destroyed && !E.ignoreUnsafe)
             for (auto& en : enemies) {
-                if (en.state == 0 || en.state == 4 || en.hp <= 0) continue;
+                if (en.state == 0 || en.state == 4 || en.hp <= 0 || defs[en.def].neutral) continue;
                 float dx = en.body.pos[0] - E.m[12], dy = en.body.pos[1] - E.m[13], dz = en.body.pos[2] - E.m[14];
                 if (dx * dx + dy * dy + dz * dz < 30.f * 30.f) { lk = true; break; }
             }

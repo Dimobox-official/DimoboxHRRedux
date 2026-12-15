@@ -45,10 +45,13 @@ public:
     void pause(bool p);
     // проиграть один раз; vol 0..1, pan -1..1; возвращает id голоса
     int play(const Pcm* p, float vol, float pan = 0, bool loop = false, float pitch = 1);
+    // Единственная дорожка брифинга или ролика. Обычные эффекты не могут её вытеснить.
+    int playNarration(const Pcm* p, float vol, bool loop = false, double frame = 0);
     void stopVoice(int id, float fadeSec = 0.05f);
     void stopAll();   // сразу, перед освобождением звуков
     // пауза игры: звучащие сейчас голоса замирают (меню играет своё); false — продолжить; dropHeld — выбросить замершие
     void holdAll(bool on);
+    void holdVoice(int id, bool on);
     bool playing(int id);
     void dropHeld();
     void setVolume(int id, float vol);
@@ -64,7 +67,9 @@ private:
     void mix(float* out, int frames);
     AAudioStream* stream = nullptr;
     std::mutex mu;
-    Voice voices[32];
+    static constexpr int effectSlots = 32;
+    Voice voices[effectSlots+1];
+    float backgroundGain = 1.f;
     int nextId = 1, outRate = 48000;
     float lpos[3] = {0, 0, 0}, lright[3] = {1, 0, 0};
     std::atomic<bool> restart{false};

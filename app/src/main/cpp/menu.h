@@ -3,6 +3,7 @@
 // выезжает на одной из пластин (Show_0_N / Show_1_N), на нём — пункты меню шрифтом anderson_rus и строки из
 // localisation_unicode/ru/original/ui.uni. Звуки: gui_sfx / gui_sfx_comp (FSB5), menu_machine (FSB4). Автор: dimobox
 #pragma once
+#include "campaign_progress.h"
 #include <functional>
 #include <array>
 #include <atomic>
@@ -116,6 +117,8 @@ struct ControlSettings {
 
 class Menu {
 public:
+    hr::Progress campaign;
+    int savedLevel() const;
     ControlSettings controls;
     bool captureKey(int code, bool first);
     bool init(const Archives& A, Mixer* mixer, Hud* hud, const std::vector<std::string>& levels);
@@ -207,7 +210,16 @@ private:
     void activate(int id);
     void sfx(const Sfx& s, float vol);
     // для попадания пальцем: прямоугольники пунктов на экране
-    struct Hit { float x0, y0, x1, y1; int idx; };
+    struct Hit { float x0, y0, x1, y1; int idx; float trackX=0, trackWidth=0; };
+    bool screenPanel=false;
+    int previewPointer=-1;
+    float pageAge=0;
+    GLuint panelProgram=0, panelVAO=0, panelVBO=0;
+    bool panelFailed=false;
+    bool drawOverlay(int width,int height);
+    void switchOverlay(int target);
+    void selectOverlay(int idx);
+    void overlayKey(int k);
     std::vector<Hit> hits;
     std::vector<Hit> lhits;              // те же пункты в разметке окна (0..1) — для луча VR
     float plateM[16]; bool plateOk = false, rayHot = false;   // rayHot — подсветка от луча (клавиатуре не мешает)

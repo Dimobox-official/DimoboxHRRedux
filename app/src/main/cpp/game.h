@@ -13,11 +13,14 @@
 #include "collision.h"
 #include "skinned.h"
 #include "ragdoll.h"
+#include "gorilla_damage.h"
 
 class Level;
 class World;
 
 struct SpawnInfo { float pos[3]; float yaw; std::string chain; int ent = -1, count = 1;
+    enum Escape { None, Run, Scene, Disabled } escape = None;
+    std::string escapePath;
     std::shared_ptr<std::vector<std::string>> plan; };   // plan — строки AIGoal (templates/ai/*.ai) точки появления   // ent — точка появления в World   // chain — цепочка шаблонов Extend через '|'
 
 // предмет, который можно подобрать (шаблоны item/*.nut, Extend = Pickable): AddStats и SoundPickup
@@ -30,7 +33,12 @@ struct SkinPropInfo {
     int staticInstance = -1;
 };
 
-struct PhysInfo {
+struct EmpConfig {
+    bool emp = false, killLevi = false;
+    float empRadius = 30.f, empHeight = 10.f, empSpeed = 50.f, freezeMin = 5.f, freezeMax = 6.5f;
+};
+
+struct PhysInfo : EmpConfig {
     int inst = -1;
     float m[16];
     bool explosive = false;
@@ -66,6 +74,7 @@ struct EnemyDef {
     const char* fire = nullptr; const char* aim = nullptr;   // анимации выстрела и прицеливания
     float fireCd = 2, fireDist = 30, shotDmg = 4; int burst = 1;
     float xp = 50; int drops = 1;   // выпадение: 0 нет, 1 малый набор, 2 большой (гориллы)
+    bool neutral = false;           // counted by its spawn point, never by combat objectives
 };
 // выстрел врага: болт киборга, плазма гориллы, ракета, граната гренадёра
 struct EnemyShot { float pos[3], vel[3], from[3]; float grav, dmg, radius, ttl, age = 0; int kind; };
@@ -92,8 +101,19 @@ struct Enemy {
     struct PlanStep { int kind = 0; int ent = -1; std::string anim, post; bool walk = false; };   // kind 0 идти, 1 animpath, 2 сон, 3 анимация
     std::shared_ptr<std::vector<PlanStep>> plan; bool planLoop = false; int planI = -1, planPh = 0; float planT = 0;
     // обломки гориллы (RagdollExplosion): поза и матрица в момент гибели, у каждого куска — положение и поворот
-    struct Debris { std::vector<float> pal; float M0[16]; std::vector<int> idx; std::vector<float> c0, pos, vel, R, w; std::vector<char> rest; float t = 0; };
+    struct Debris {
+        std::vector<float> pal; float M0[16]; std::vector<int> idx;
+        std::vector<float> c0, pos, vel, R, w; std::vector<char> rest;
+        float t = 0, radius = .08f;
+        std::shared_ptr<Debris> previous; // an older group keeps its own pose and velocity
+    };
     std::shared_ptr<Debris> deb;
+    GorillaDamage gorilla;
+    float empLeft = 0.f, empSpark = 0.f;
+    bool empWake = false;
+#ifdef HR_PC
+    bool gorillaPreview = false;
+#endif
     uint8_t gib = 0;       // зомби: 1 — убит разрезом (отлетают части), 2 — сильным ударом (RagdollExplosionOnDamage 65)
     // ИИ: путь по графу waypoints уровня, обход препятствий, выход из застревания
     std::vector<int> path; int pathI = 0;
@@ -135,6 +155,7 @@ struct Decal { float pos[3], ax[3], ay[3]; uint8_t tex; float col; };
 struct MuzzleFx { float pos[3]; float size, grow, rot, life, maxLife, r, g, b; int tex; };
 
 class Game {
+    friend struct Survival;
 public:
     bool init(const Archives& A, Mixer* mixer, class Scripts* S = nullptr);
     void startMusic(const Archives& A, const std::vector<std::string>& names, const std::string& ambient, float after) {
@@ -148,6 +169,15 @@ public:
     void lockButtons(World& w) const;   // кнопки «заблокированы», пока в 30 м есть проснувшиеся живые враги (как AddToCheckAllKilled)
     World* wld = nullptr; Level* curLvl = nullptr;
     std::vector<SpawnInfo> spawnDefs;
+    // A cutscene actor is never targetable and never joins combat or blocks a switch.
+    struct EscapeActor {
+        int source = -1, path = -1;
+        float pos[3] = {}, angle = 0, elapsed = 0, duration = 0;
+        const Clip* clip = nullptr;
+    };
+    std::vector<EscapeActor> escapes;
+    bool startEscape(const SpawnInfo& s);
+    void updateEscapes(float dt);
     std::vector<std::pair<int, std::string>> worldEv;   // события в World — после кадра врагов (\x01 — смерть врага точки)
     float lastPl[3] = {0, 0, 0};   // ступни игрока (последний кадр) — для тряски camera_shake
     int spawnFrom(int ent);
@@ -162,6 +192,8 @@ public:
     void drawBeams(const float* cam, const float* R, const float* U);
 #ifdef HR_PC
     void testCircuits(Level& level, bool start);
+    bool testGorilla(Level& level, const float* feet, float yaw, int phase);
+    bool testEmp(Level& level, int phase, float* center);
 #endif
     // fwd — направление взгляда; возвращает true, если игрок погиб
     bool update(const Archives& A, Level& lvl, Player& pl, const float* eye, const float* fwd, bool fire, float dt);
@@ -182,6 +214,10 @@ public:
     void setPhysics(const std::vector<PhysInfo>& v, Level& lvl);
     void setSkinProps(const Archives& A, const std::vector<SkinPropInfo>& v, Level& level);
     int terminalEnt = -1, terminalAction = 0;
+    enum class TerminalCue { Enter, Hover, Accepted, Denied, Leave };
+    void prepareTerminalAudio(int language);
+    void terminalCue(TerminalCue cue, bool allowSpeech = true);
+    void stopTerminalSpeech();
     void initProjMeshes(const Archives& A, Level& lvl);   // модели ракеты/гранат из data/items (пул экземпляров уровня)
     void drawWorldFx(const float* VP, const float* cam, const float* right, const float* up);   // снаряды, трассеры
     int collectLights(const float* cam, float (*P)[3], float (*C)[3], float* Rr, int maxN) const;
@@ -332,18 +368,42 @@ private:
         float alarm = 0, alarmT = 0, wob = 0, wobPh = 0, hop = -1, hopDir = 1, fireT = 0, M0[16];
         float bE = 0, bRE = 0, bP = 0, bRP = 0, bF = 0;
         bool elec = false; float elecR = 15, elecDps = 6, elecDelay = 5, elecT = -1, elecTick = 0; int elecRays = 5, snd = 0;
+        int empIndex = -1;
         // У обычных разрушаемых объектов burn служит только таймером удаления.
         bool flameFx() const { return vehicle || ((bE > 0 || bP > 0) && !elec && snd != 2 && snd != 3); }
     };
     // молния электрического предмета: от предмета к роботу (или в стену — слабая, Beam_lightning_gun_weak)
     struct Arc { float a[3], b[3], life, maxLife; bool env; int seed; };
     std::vector<Arc> arcs;
+    // Targets are sampled once, like the template's timed object events.
+    // Enemy indices are stable during a level, unlike pointers after a spawn.
+    struct EmpHit { size_t enemy; float delay, seconds; bool kill; };
+    struct EmpWave { float origin[3], radius, speed, age = 0.f; };
+    std::vector<EmpConfig> empBarrels;
+    std::vector<EmpHit> empHits;
+    std::vector<EmpWave> empWaves;
+    Sfx sEmp;
+    void detonateEmp(const PhysObj& o);
+    void updateEmp(Level& level, float dt);
+    bool frozenByEmp(Enemy& e, float dt);
+    void drawEmpWaves();
+    void wakeEnemy(Enemy& e);
+#ifdef HR_PC
+    struct EmpTest {
+        int barrel = -1, inside = -1, outside = -1;
+        float anim = 0, stateTime = 0, outsideAnim = 0, delay = 0, duration = 0;
+        int state = -1;
+        bool stopped = false, checked = false;
+    } empTest;
+#endif
     struct Rail { float a[3], b[3], life, maxLife; };   // луч рейлгана (fx_railgun_shot: красный след)
     std::vector<Rail> rails;
 public:
     // дождь (areamodifiervolume: RainEnabled, RainBoxMaxZ, fx_rain_cylinder / _light): капли вокруг игрока,
     // Под крышами сухо. Клетки 0,5 м при высоком качестве и 1 м на слабых устройствах.
     void setRain(bool on, float top, float density) { rainOn = on; rainTop = top; rainK = density; drops.clear(); splashes.clear(); rainMap.clear(); }
+    bool rainEnabled() const { return rainOn && rainK > 0.f; }
+    bool rainExposed(const Level& lvl, const float* cam);
 private:
     bool rainOn = false; float rainTop = 30, rainK = 1;
     struct Drop { float p[3], gz, v, vx, vy; };
@@ -391,6 +451,11 @@ private:
     float& ammoRef() { return curGun ? ep2 : ep1; }
     int rayEnemies(const float* o, const float* d, float maxT, float& t) const;
     void damageEnemy(Level& lvl, int i, float dmg, const float* at3, bool heavy);
+    void finishEnemy(Level& lvl, Enemy& e, float dmg, bool heavy);
+    void stepGorilla(Level& lvl, Enemy& e, float dt);
+    void detachGorilla(Enemy& e, uint8_t part);
+    void loadConcreteMixer(SkinnedModel& model);
+    void updateConcreteMixer(Enemy& e, const Collision& col, const float* player, float distance, float dt);
     void startRagdoll(Enemy& e);          // смерть: тело становится рэгдоллом и отлетает от удара
     void bombBoom(Level& lvl, Enemy& e);  // взрыв мины (remains_bomb.nut)
     void explode(Level& lvl, const float* p, float dmg, float radius, float r, float g, float b, float playerDmg = -1, float force = 0, float playerR = -1, bool fx = true);
@@ -402,6 +467,7 @@ private:
         Sfx fireLoop, fireTail, afterFire, noAmmo, pain, death, impactEnemy, impactWall, step, land, dash, landHard;
         Sfx birdWake, birdAttack, birdPain, birdDeath, bombCount, bombExplo;
         Sfx gorWake, gorAttack, gorPain, gorDeath, gorStep;
+        Sfx mixerWake, mixerPain, mixerDeath, mixerStep;
         Sfx cybWake, cybAttack, cybPain, cybDeath, cybStep, none;
         Sfx shotBolt, shotShotgun, shotRocket, shotPlasma, shotGren, shotStacker;
         Sfx hpLarge, hpSmall, enLarge, enSmall, xpLarge, xpSmall;
@@ -420,6 +486,17 @@ private:
         float elapsed = 0, away = 0;
     };
     std::vector<Station> stations;
+    struct TerminalAudio {
+        int language = -1;
+        const Pcm* ui[5] = {};
+        const Pcm* idle = nullptr;
+        const Pcm* doors[2] = {};
+        const Pcm* options[4] = {};
+        Pcm lines[3];
+        int hum = 0, effect = 0, speech = 0, door = 0, option = 0;
+        bool open = false;
+    } terminalAudio;
+    void stopTerminalAudio();
     double lastStationTick = 0;
     void updateStations(const float* eye, float dt);
     std::map<std::string, std::unique_ptr<SkinnedModel>> spModels;

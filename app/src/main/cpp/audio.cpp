@@ -188,7 +188,11 @@ bool Mixer::start() {
     AAudioStreamBuilder_delete(b);
     if (r != AAUDIO_OK) { LOGI("audio: не открыт поток (%d)", r); stream = nullptr; return false; }
     outRate = AAudioStream_getSampleRate(stream);
-    AAudioStream_requestStart(stream);
+    r = AAudioStream_requestStart(stream);
+    if (r != AAUDIO_OK) {
+        LOGI("audio: stream start failed (%d)",r);
+        AAudioStream_close(stream); stream = nullptr; return false;
+    }
     LOGI("audio: %d Гц, буфер %d", outRate, AAudioStream_getBufferSizeInFrames(stream));
     return true;
 }
@@ -219,6 +223,15 @@ void Mixer::mix(float* out, int frames) {
     memset(out, 0, sizeof(float) * 2 * frames);
     std::lock_guard<std::mutex> lk(mu);
     for (auto& v : voices) {
+        if (&v == voices + effectSlots) {
+            // Сначала суммируется окружение, затем плавно приглушается перед добавлением голоса.
+            const float target = v.active && !v.held ? .48f : 1.f;
+            const float step = 1.f / (outRate * (target < backgroundGain ? .12f : .45f));
+            for (int i=0; i<frames && (backgroundGain < 1.f || target < 1.f); ++i) {
+                backgroundGain += std::clamp(target-backgroundGain,-step,step);
+                out[i*2] *= backgroundGain; out[i*2+1] *= backgroundGain;
+            }
+        }
         if (!v.active || v.held) continue;
         const Pcm& p = *v.p;
         size_t n = p.frames();
@@ -247,13 +260,26 @@ void Mixer::mix(float* out, int frames) {
     for (int i = 0; i < 2 * frames; i++) out[i] = tanhf(out[i]);   // мягкое ограничение вместо щелчков перегруза
 }
 
+int Mixer::playNarration(const Pcm* p, float vol, bool loop, double frame) {
+    if (!stream || !p || p->ch < 1 || p->rate < 1 || frame < 0 || frame >= p->frames()) return 0;
+    std::lock_guard<std::mutex> lk(mu);
+    Voice& v = voices[effectSlots];
+    v = {};
+    v.p = p; v.pos = frame; v.step = (double)p->rate / outRate;
+    v.vol = vol; v.loop = loop; v.active = true; v.id = nextId++;
+    return v.id;
+}
+
 int Mixer::play(const Pcm* p, float vol, float pan, bool loop, float pitch) {
     if (!p || !stream || vol <= 0.001f) return 0;
     std::lock_guard<std::mutex> lk(mu);
     Voice* best = nullptr;
-    for (auto& v : voices) if (!v.active) { best = &v; break; }
+    for (int i=0; i<effectSlots; ++i) if (!voices[i].active) { best = &voices[i]; break; }
     if (!best) {   // все заняты — вытесняем самый тихий неповторяющийся
-        for (auto& v : voices) if (!v.loop && !v.held && (!best || v.vol < best->vol)) best = &v;
+        for (int i=0; i<effectSlots; ++i) {
+            auto& v = voices[i];
+            if (!v.loop && !v.held && (!best || v.vol < best->vol)) best = &v;
+        }
         if (!best) return 0;
     }
     Voice& v = *best;
@@ -283,6 +309,11 @@ bool Mixer::playing(int id) {
 void Mixer::holdAll(bool on) {
     std::lock_guard<std::mutex> lk(mu);
     for (auto& v : voices) if (v.active) v.held = on;
+}
+void Mixer::holdVoice(int id, bool on) {
+    if (!id) return;
+    std::lock_guard<std::mutex> lk(mu);
+    for (auto& v : voices) if (v.active && v.id == id) { v.held = on; return; }
 }
 void Mixer::dropHeld() {
     std::lock_guard<std::mutex> lk(mu);

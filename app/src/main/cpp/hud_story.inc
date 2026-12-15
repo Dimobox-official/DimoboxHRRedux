@@ -1,3 +1,46 @@
+std::string Hud::storyText(Menu& menu, const std::string& id) {
+    std::string key = id.compare(0, 4, "LOC:") == 0 ? id.substr(4) : id;
+    if (key.empty()) return std::string{};
+    // Не показывать на экране отсутствующие ключи, например level2_o1_1_d1.
+    const bool literal = id == key && (key.find_first_of(" \t\n") != std::string::npos ||
+                          key.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos);
+    std::string line = menu.text(key, literal ? key.c_str() : "");
+    auto replace = [&](const char* token, const std::string& value) {
+        for (size_t pos = 0; (pos = line.find(token, pos)) != std::string::npos; pos += value.size())
+            line.replace(pos, strlen(token), value);
+    };
+    replace("\\n", "\n");
+    if (line.find("$KEY") == std::string::npos) return line;
+    bool en = menu.flags.lang != 0;
+#ifdef HR_PC
+    const char* names[] = {"$KEY_MOVE_FORWARD$","$KEY_MOVE_BACKWARD$","$KEY_MOVE_LEFT$","$KEY_MOVE_RIGHT$",
+                           "$KEY_JUMP$","$KEY_SPRINT$","$KEY_DASH$","$KEY_USE$"};
+    for (int k = 0; k < 8; ++k) replace(names[k], menu.controls.keyName(k));
+    replace("$KEY_WEAPON_1$", "1"); replace("$KEY_WEAPON_2$", "2");
+    replace("$KEY_ATTACK_PRIMARY$", en ? "LMB" : "ЛКМ");
+    replace("$KEYS_MOVE$", menu.controls.keyName(0) + "/" + menu.controls.keyName(1) + "/" +
+                           menu.controls.keyName(2) + "/" + menu.controls.keyName(3));
+#else
+    replace("$KEY_MOVE_FORWARD$", en ? "up" : "вверх"); replace("$KEY_MOVE_BACKWARD$", en ? "down" : "вниз");
+    replace("$KEY_MOVE_LEFT$", en ? "left" : "влево"); replace("$KEY_MOVE_RIGHT$", en ? "right" : "вправо");
+    replace("$KEYS_MOVE$", en ? "left stick" : "левый джойстик");
+    replace("$KEY_WEAPON_1$", en ? "switch" : "смены");
+    replace("$KEY_WEAPON_2$", en ? "switch" : "смены");
+    replace("$KEY_ATTACK_PRIMARY$", en ? "orange circle" : "оранжевый круг");
+    replace("$KEY_USE$", en ? "Use" : "Действие");
+    replace("$KEY_JUMP$", en ? "Jump" : "Прыжок"); replace("$KEY_SPRINT$", en ? "Sprint" : "Бег");
+#endif
+    // ПКМ в порте вызывает рывок.
+    if (line.find("$KEY_ATTACK_SECONDARY$") != std::string::npos)
+        return std::string(en ? "Secondary action is unavailable in this build." : "Дополнительное действие в этой сборке недоступно.");
+    // Список целей и архив КПК не имеют привязки в порте.
+    if (line.find("$KEY_OBJECTIVES$") != std::string::npos)
+        return std::string(en ? "New objectives appear at the top of the screen." : "Новые задания появляются вверху экрана.");
+    if (line.find("$KEY_PDA$") != std::string::npos)
+        return std::string(en ? "PDA archive is unavailable in this build." : "Архив КПК в этой сборке недоступен.");
+    return line;
+}
+
 // animatix/hud/briefing.aix, animatix/sw/hud/subtitle.aix. Координаты в пикселях от верхнего края.
 void Hud::drawStory(int W, int H, Menu& menu, const std::string& title, const std::string& body,
                     const std::string& speaker, float age, float remaining, bool subtitle, bool hint, bool left) {
@@ -13,42 +56,15 @@ void Hud::drawStory(int W, int H, Menu& menu, const std::string& title, const st
         l = {};
         l.w = W; l.h = H; l.lang = menu.flags.lang; l.subtitle = subtitle;
         l.titleKey = title; l.bodyKey = body; l.speaker = speaker;
-        auto localized = [&](const std::string& id) {
-            std::string key = id.compare(0, 4, "LOC:") == 0 ? id.substr(4) : id;
-            if (key.empty()) return std::string{};
-            std::string line = menu.text(key, key.c_str());
-            auto replace = [&](const char* token, const std::string& value) {
-                for (size_t pos = 0; (pos = line.find(token, pos)) != std::string::npos; pos += value.size())
-                    line.replace(pos, strlen(token), value);
-            };
-            replace("\\n", "\n");
-            if (line.find("$KEY_") == std::string::npos) return line;
-            bool en = menu.flags.lang != 0;
-#ifdef HR_PC
-            const char* names[] = {"$KEY_MOVE_FORWARD$","$KEY_MOVE_BACKWARD$","$KEY_MOVE_LEFT$","$KEY_MOVE_RIGHT$",
-                                   "$KEY_JUMP$","$KEY_SPRINT$","$KEY_DASH$","$KEY_USE$"};
-            for (int k = 0; k < 8; ++k) replace(names[k], menu.controls.keyName(k));
-            replace("$KEY_WEAPON_1$", "1"); replace("$KEY_WEAPON_2$", "2");
-            replace("$KEY_ATTACK_PRIMARY$", en ? "LMB" : "ЛКМ");
-            replace("$KEY_ATTACK_SECONDARY$", en ? "RMB" : "ПКМ");
-#else
-            replace("$KEY_MOVE_FORWARD$", en ? "up" : "вверх"); replace("$KEY_MOVE_BACKWARD$", en ? "down" : "вниз");
-            replace("$KEY_MOVE_LEFT$", en ? "left" : "влево"); replace("$KEY_MOVE_RIGHT$", en ? "right" : "вправо");
-            replace("$KEY_JUMP$", en ? "Jump" : "Прыжок"); replace("$KEY_SPRINT$", en ? "Sprint" : "Бег");
-#endif
-            // Список целей и архив КПК не имеют привязки в порте.
-            if (line.find("$KEY_OBJECTIVES$") != std::string::npos)
-                return std::string(en ? "New objectives appear in the upper right." : "Новые задания появляются в правом верхнем углу.");
-            if (line.find("$KEY_PDA$") != std::string::npos)
-                return std::string(en ? "PDA archive is unavailable in this build." : "Архив КПК в этой сборке недоступен.");
-            return line;
-        };
-        l.title = localized(title);
+        const bool objective = title.rfind("UI_message_objective_",0) == 0;
+        l.title = storyText(menu,title);
+        if (objective) l.title = l.title.substr(0,l.title.find_first_of("\n%"));
         const std::string portrait = "frame_anim_" + speaker;
         if (!subtitle && frameTex && !speaker.empty() && has((portrait + "_0").c_str())) l.face = portrait;
         l.textWidth = width - 3 * pad - (l.face.empty() ? 0.f : portraitW + pad);
         l.lineH = h * (subtitle ? .041f : .035f) * (menu.uiFontK() > 1.f ? 1.10f : 1.f);
-        const auto message = localized(body);
+        const auto message = storyText(menu,body);
+        if (message.empty() && l.title.empty()) l.face.clear();
         std::istringstream paragraphs(message);
         std::string paragraph, word;
         while (std::getline(paragraphs, paragraph)) {
@@ -106,8 +122,15 @@ void Hud::drawStory(int W, int H, Menu& menu, const std::string& title, const st
         for (int i = first; i < last; ++i) longest = std::max(longest, font.width(l.lines[i],lineH));
         w = std::min(width, longest + 3 * pad);
     }
-    const float x = subtitle ? (W - w) * .5f : left ? 2 * pad : W - w - 2 * pad + (1 - alpha) * pad * 2;
-    const float y = subtitle ? H * .85f - height : H * .032f;
+    float x = subtitle ? (W - w) * .5f : left ? 2 * pad : W - w - 2 * pad + (1 - alpha) * pad * 2;
+    float y = subtitle ? H * .85f - height : H * .032f;
+#ifndef HR_PC
+    // Угловые кнопки управления занимают первые 0,176 высоты экрана.
+    if (!subtitle && !menu.flags.cardboard) {
+        if (left) y = H * .20f;
+        else x -= std::min(H * .182f,std::max(0.f,x-W*.46f));
+    }
+#endif
     const float mat[16] = {2.f/W,0,0,0, 0,2.f/H,0,0, 0,0,1,0, -1,-1,0,1};
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);

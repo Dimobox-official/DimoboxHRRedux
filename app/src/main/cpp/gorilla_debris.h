@@ -140,3 +140,37 @@ static const char* GORILLA_DEBRIS[] = {
     "gorillas_grenadier:korpus_launcher_05",
     "gorillas_grenadier:korpus_launcher_02",
 };
+
+// Map the current visible variant, not the whole .rhsm (three overlapping rigs).
+// The long supports are walking legs. The actual arms include the bearings and
+// six finger links on each side, all frozen together at separation.
+static void markGorillaParts(SkinnedModel& m) {
+    using G = GorillaDamage;
+    SkinnedModel::Sub *shell = nullptr, *broken = nullptr, *eye = nullptr, *fallback = nullptr;
+    unsigned plates = 0, left = 0, right = 0;
+    for (auto& s : m.subs) {
+        if (!s.visible || !s.tex || !s.triCount || s.fx) continue;
+        const auto n = lower(s.name);
+        if (n == "gorillas_melee:korpus_przod_lp") shell = &s;
+        else if (n == "gorillas_melee:korpus_przod_lpdestruct01") broken = &s;
+        else if (n == "gorillas_melee:oko_lp") eye = &s;
+        else if (n == "gorillas_melee:oslona_srodek_p" || n == "gorillas_melee:oslona_srodek_p01" ||
+                 n == "gorillas_melee:oslona_bok_p01" || n == "gorillas_melee:oslona_bok_p02" ||
+                 n == "gorillas_melee_heavy:armor_11" || n == "gorillas_melee_heavy:armor_14" ||
+                 n == "gorillas_ranged:body_04" || n == "gorillas_ranged:body_05" ||
+                 n == "gorillas_grenadier:korpus_lp_26" || n == "gorillas_grenadier:korpus_lp_28") {
+            s.part = G::Belly; ++plates;
+        } else if (s.c[2] < 1.3f && fabsf(s.c[0]) < .6f) {
+            if ((s.bone >= 15 && s.bone <= 17) || (s.bone >= 43 && s.bone <= 50)) { s.part = G::Left; ++left; }
+            if ((s.bone >= 20 && s.bone <= 22) || (s.bone >= 51 && s.bone <= 58)) { s.part = G::Right; ++right; }
+        } else if (s.c[2] > 1.35f && s.c[2] < 1.95f && s.c[1] < -.14f && fabsf(s.c[0]) < .45f &&
+                   s.triCount >= 30 && s.triCount < 400 && (!fallback || s.c[1] < fallback->c[1])) fallback = &s;
+    }
+    if (!plates && fallback) { fallback->part = G::Belly; ++plates; }
+    if (shell && broken) {
+        shell->part = G::Intact;
+        broken->part = G::Cracked;
+        if (eye) eye->part = G::Intact;
+    }
+    LOGI("gorilla: plate %u, left arm %u, right arm %u, shell swap %d", plates, left, right, shell && broken);
+}

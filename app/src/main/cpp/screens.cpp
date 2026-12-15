@@ -22,7 +22,7 @@ void main(){
 // uClipX/uClipY — полные оси рамки экрана (обрезка содержимого рекламы по сетке); нулевые — без обрезки
 static const char* SFS = R"(#version 300 es
 precision mediump float;
-in vec2 vUV; in vec3 vW; uniform sampler2D uTex; uniform vec4 uCol; uniform vec2 uAd; uniform highp vec3 uClipC, uClipX, uClipY; out vec4 o;
+in vec2 vUV; in highp vec3 vW; uniform sampler2D uTex; uniform vec4 uCol; uniform vec2 uAd; uniform highp vec3 uClipC, uClipX, uClipY; out vec4 o;
 void main(){
   highp float lx = dot(uClipX, uClipX);
   if (lx > 0.0) {
@@ -159,7 +159,8 @@ bool Screens::parse(const Archives& A, const std::string& fileIn, AixObj& root, 
             o.vbs = attr(tag, "timeline_visible_before_start") == "1";
             o.randStart = attr(tag, "timeline_loop_start_random") == "1";
             o.visible = attr(tag, "visible") != "0"; o.render = attr(tag, "sprite_render") != "0";
-            o.keepAspect = !attr(tag, "sprite_keep_aspect").empty();
+            v=attr(tag,"sprite_keep_aspect");
+            o.keepAspect = v=="1" || v=="y" || v=="x";
             pair2(attr(tag, "base_size"), o.bw, o.bh);
             if (!(v = attr(tag, "color[0]")).empty()) o.col0 = o.col1 = (uint32_t)strtoul(v.c_str(), nullptr, 16);
             if (!(v = attr(tag, "color[1]")).empty()) o.col1 = (uint32_t)strtoul(v.c_str(), nullptr, 16);
@@ -402,6 +403,32 @@ void Screens::draw(const float* VP, const float* cam, const std::vector<Item>& i
     glBindVertexArray(0);
 }
 
+// Read the authored pivot once per mesh. Some panels have an off-centre origin.
+const Screens::Frame& Screens::panelFrame(int w, int h) {
+    auto key=std::make_pair(w,h);
+    auto cached=frames.find(key);
+    if(cached!=frames.end()) return cached->second;
+    Frame& frame=frames[key];
+    frame.width=float(w); frame.height=float(h);
+    std::vector<uint8_t> d;
+    std::string file="data/meshes/"+std::to_string(w)+"x"+std::to_string(h)+".rhm";
+    if(!arch || !arch->read(file,d) || d.size()!=156 || memcmp(d.data(),"RHM ",4)) return frame;
+    float lo[3]{},hi[3]{};
+    for(int i=0;i<4;i++) {
+        float p[3]; memcpy(p,d.data()+16+i*32,sizeof p);
+        for(int k=0;k<3;k++){
+            if(!std::isfinite(p[k]) || std::fabs(p[k])>32.f) return frame;
+            if(!i || p[k]<lo[k]) lo[k]=p[k];
+            if(!i || p[k]>hi[k]) hi[k]=p[k];
+        }
+    }
+    if(std::fabs(hi[0]-lo[0]-w)>.05f || std::fabs(hi[2]-lo[2]-h)>.05f || hi[1]-lo[1]>.01f) return frame;
+    for(int k=0;k<3;k++) frame.center[k]=(hi[k]+lo[k])*.5f;
+    frame.width=hi[0]-lo[0]; frame.height=hi[2]-lo[2];
+    LOGI("panel: %s pivot=%.4f,%.4f,%.4f",file.c_str(),frame.center[0],frame.center[1],frame.center[2]);
+    return frame;
+}
+
 void Screens::drawHolo(const float* VP, const float* cam, const std::vector<Holo>& items, float time) {
     if (!ok() || items.empty()) return;
     holoMode = true;
@@ -409,21 +436,26 @@ void Screens::drawHolo(const float* VP, const float* cam, const std::vector<Holo
     glUniformMatrix4fv(uMVP, 1, GL_FALSE, VP);
     glUniform2f(uAd, -1, 0);
     glActiveTexture(GL_TEXTURE0); boundAtlas = -1;
+    glEnable(GL_DEPTH_TEST);
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE);   // голограмма светится: аддитивно
     glDepthMask(GL_FALSE); glDisable(GL_CULL_FACE);
     glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(-2.f, -4.f);
     for (auto& it : items) {
         if (it.scene >= (int)holos.size()) continue;
         const float* m = it.m;
-        // сетка data/meshes/WxH: квадрат W×H в плоскости X–Z объекта (с масштабом матрицы)
-        float ex[3] = {m[0] * it.w, m[1] * it.w, m[2] * it.w}, ey[3] = {m[8] * it.h, m[9] * it.h, m[10] * it.h};
-        float c[3] = {m[12], m[13], m[14]};
-        {   // чуть к зрителю: у лавок с рекламой решётка корпуса стоит на пару сантиметров перед сеткой экрана
-            float n[3] = {ex[1] * ey[2] - ex[2] * ey[1], ex[2] * ey[0] - ex[0] * ey[2], ex[0] * ey[1] - ex[1] * ey[0]};
-            float nl = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) + 1e-9f;
-            float tv = (cam[0] - c[0]) * n[0] + (cam[1] - c[1]) * n[1] + (cam[2] - c[2]) * n[2];
-            float k = (tv >= 0 ? 0.04f : -0.04f) / nl;
-            for (int j = 0; j < 3; j++) c[j] += n[j] * k;
+        float ex[3],ey[3],c[3];
+        const auto& frame=panelFrame(int(it.w),int(it.h));
+        for(int k=0;k<3;k++){
+            c[k]=m[12+k]+m[k]*frame.center[0]+m[4+k]*frame.center[1]+m[8+k]*frame.center[2];
+            ex[k]=m[k]*frame.width; ey[k]=m[8+k]*frame.height;
+        }
+        // Opposite faces of the same sign share a frame. Never blend their two movies.
+        float normal[3]={ex[1]*ey[2]-ex[2]*ey[1],ex[2]*ey[0]-ex[0]*ey[2],ex[0]*ey[1]-ex[1]*ey[0]};
+        float facing=0;
+        for(int k=0;k<3;k++) facing+=normal[k]*(cam[k]-c[k]);
+        if(facing<0) {
+            if(it.paired) continue;
+            for(float& x:ex) x=-x;
         }
         float pw = sqrtf(ex[0] * ex[0] + ex[1] * ex[1] + ex[2] * ex[2]), ph = sqrtf(ey[0] * ey[0] + ey[1] * ey[1] + ey[2] * ey[2]);
         if (pw < 0.001f || ph < 0.001f) continue;
@@ -459,7 +491,7 @@ void Screens::drawHolo(const float* VP, const float* cam, const std::vector<Holo
 
 void Screens::destroy() {
     for (auto& a : atl) if (a.tex) glDeleteTextures(1, &a.tex);
-    atl.clear(); holos.clear(); holoIdx.clear(); fileCache.clear();
+    atl.clear(); holos.clear(); holoIdx.clear(); fileCache.clear(); frames.clear();
     if (prog) glDeleteProgram(prog);
     if (vbo) glDeleteBuffers(1, &vbo);
     if (vao) glDeleteVertexArrays(1, &vao);

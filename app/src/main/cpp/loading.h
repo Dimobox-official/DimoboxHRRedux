@@ -21,6 +21,10 @@ public:
     void begin(const Archives& A, Mixer* mix, const std::string& level, int lang, bool intro);
     // ролик без полосы загрузки (интро игры из data/cs/intro.lst): путь в архиве и имя звука в gui_movie.fsb
     void beginMovie(const Archives& A, Mixer* mix, const std::string& path, const std::string& snd);
+    // Уровень: сначала тяжёлая синхронная подготовка, затем кино параллельно загрузке текстур.
+    bool preparingIntro() const { return deferred; }
+    bool levelIntro() const { return !introPath.empty(); }
+    void startIntro(const Archives& A);
     bool wasTapped() const { return tapped; }
     // кадр: loaded — уровень готов; возвращает true, когда пора начинать игру
     bool update(float dt, bool loaded);
@@ -34,12 +38,15 @@ public:
     void destroy();                    // GL-ресурсы
     ~LoadScreen() { end(); }
 private:
+    void startMedia(const Archives& A,const std::string& name,const std::string& snd,bool loop);
+    bool deferred = false, mediaOpen = false, english = false;
+    std::string introPath, introSound;
     bool loadTga(const Archives& A, const std::string& name, GLuint& tex, int& w, int& h);
     void quad(float x, float y, float w, float h, GLuint tex, float r, float g, float b, float a, float u0 = 0, float u1 = 1);
     VideoPlayer video;
     Mixer* mix = nullptr;
     std::thread audioTh;
-    std::shared_ptr<Pcm> pcm, prevPcm;   // прежний звук живёт, пока его голос затухает
+    std::unique_ptr<Pcm> pcm;   // владелец до join декодера и синхронного stopVoice
     std::atomic<int> voice{0};
     std::atomic<bool> quit{false};
     bool on = false, tapped = false, needTap = true, texOk = false, movie = false;

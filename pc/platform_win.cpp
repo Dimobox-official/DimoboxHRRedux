@@ -537,6 +537,8 @@ static void saveShot(const std::string& name) {
     LOGI("снимок: %s.bmp", name.c_str());
 }
 
+void pcTestShot(const char* label) { if (getenv("HR_SMOKE")) saveShot(label); }
+
 static void dispatch(android_app* app, android_poll_source*) {
     if (gCur.cmd) { if (app->onAppCmd) app->onAppCmd(app, gCur.c); }
     else if (app->onInputEvent) app->onInputEvent(app, &gCur.e);
@@ -884,6 +886,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     wc.hIcon = LoadIcon(inst, MAKEINTRESOURCE(1)); wc.lpszClassName = L"HRReduxPC";
     RegisterClassExW(&wc);
     RECT r{0, 0, 1600, 900};
+    if (getenv("HR_SMOKE") && getenv("HR_TEST_SIZE")) {
+        int width=0,height=0;
+        if (sscanf(getenv("HR_TEST_SIZE"),"%dx%d",&width,&height)==2 && width>=480 && width<=4096 && height>=320 && height<=2400) {
+            r.right=width; r.bottom=height;
+        }
+    }
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     gWnd = CreateWindowExW(0, wc.lpszClassName, L"Dimobox HR Redux", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                            r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);

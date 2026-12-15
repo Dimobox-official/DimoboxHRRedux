@@ -8,8 +8,8 @@ android {
         applicationId = "com.dimobox.hrmobile.beta"
         minSdk = 26
         targetSdk = 34
-        versionCode = 38
-        versionName = "beta38"
+        versionCode = 39
+        versionName = "beta39"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { cppFlags += "-std=c++17"; arguments += "-DANDROID_STL=c++_static" } }
     }

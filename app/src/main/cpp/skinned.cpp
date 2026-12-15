@@ -3,6 +3,8 @@
 // .rhsm: 'RHSM', u32 @0x20 — число матриц, 64 байта на матрицу; u32 0, u32 nSub, подсетки как в .metabin;
 //        затем u32 n и на каждую подсетку блок материала: u32 nPairs, пары строк ("Diffuse", файл, ..., "Material", имя)
 #include "skinned.h"
+#include "gorilla_damage.h"
+#include <tuple>
 #include <chrono>
 #include "dds.h"
 #include "level.h"
@@ -536,28 +538,30 @@ void SkinRenderer::begin(const float* viewProj, const float* cam, const float* f
 
 // один вызов отрисовки на текстуру: собираем индексы видимых подсеток
 void SkinnedModel::rebuild() {
-    std::map<std::pair<GLuint, GLuint>, std::vector<uint16_t>> byTex;
-    for (auto& s : subs)
-        if (s.visible && s.tex && !s.fx && s.iStart + 3 * s.triCount <= allInd.size()) {
-            auto& v = byTex[{s.tex, s.ntex}];
+    // A submesh belongs to a single damage group. One shared index buffer
+    // serves every instance, regardless of which pieces are still attached.
+    std::vector<uint16_t> packed;
+    auto buildGroups = [&](std::vector<Group>& out, bool body) {
+        std::map<std::tuple<GLuint, GLuint, uint8_t>, std::vector<uint16_t>> byTex;
+        for (const auto& s : subs) {
+            if (!s.visible || !s.tex || s.fx || (body && s.debris) || s.iStart + 3 * s.triCount > allInd.size()) continue;
+            auto& v = byTex[{s.tex, s.ntex, s.part}];
             v.insert(v.end(), allInd.begin() + s.iStart, allInd.begin() + s.iStart + 3 * s.triCount);
         }
-    std::vector<uint16_t> packed;
-    groups.clear();
-    for (auto& kv : byTex) { groups.push_back({kv.first.first, (uint32_t)packed.size(), (uint32_t)kv.second.size(), kv.first.second}); packed.insert(packed.end(), kv.second.begin(), kv.second.end()); }
-    {   // без обломков
-        std::map<std::pair<GLuint, GLuint>, std::vector<uint16_t>> bt;
-        for (auto& s : subs)
-            if (s.visible && s.tex && !s.fx && !s.debris && s.iStart + 3 * s.triCount <= allInd.size()) {
-                auto& v = bt[{s.tex, s.ntex}];
-                v.insert(v.end(), allInd.begin() + s.iStart, allInd.begin() + s.iStart + 3 * s.triCount);
-            }
-        bodyGroups.clear();
-        for (auto& kv : bt) { bodyGroups.push_back({kv.first.first, (uint32_t)packed.size(), (uint32_t)kv.second.size(), kv.first.second}); packed.insert(packed.end(), kv.second.begin(), kv.second.end()); }
+        out.clear();
+        for (const auto& kv : byTex) {
+            out.push_back({std::get<0>(kv.first), (uint32_t)packed.size(), (uint32_t)kv.second.size(), std::get<1>(kv.first), std::get<2>(kv.first)});
+            packed.insert(packed.end(), kv.second.begin(), kv.second.end());
+        }
+    };
+    buildGroups(groups, false);
+    buildGroups(bodyGroups, true);
+    {
         pieces.clear();
         for (size_t i = 0; i < subs.size(); i++) {
             auto& s = subs[i];
-            if (!s.visible || !s.tex || s.fx || !s.debris || s.iStart + 3 * s.triCount > allInd.size()) continue;
+            bool separable = s.debris || (s.part & (GorillaDamage::Belly | GorillaDamage::Left | GorillaDamage::Right));
+            if (!s.visible || !s.tex || s.fx || !separable || s.iStart + 3 * s.triCount > allInd.size()) continue;
             pieces.push_back({s.tex, s.ntex, (uint32_t)packed.size(), 3 * s.triCount, (int)i});
             packed.insert(packed.end(), allInd.begin() + s.iStart, allInd.begin() + s.iStart + 3 * s.triCount);
         }
@@ -647,7 +651,7 @@ void SkinRenderer::drawPieces(const SkinnedModel& m, const std::vector<float>& p
     glBindVertexArray(0);
 }
 
-void SkinRenderer::draw(const SkinnedModel& m, const float* model, const std::vector<float>& palette, float flash, bool bodyOnly, GLuint vaoOverride) {
+void SkinRenderer::draw(const SkinnedModel& m, const float* model, const std::vector<float>& palette, float flash, bool bodyOnly, GLuint vaoOverride, uint8_t detached) {
     glBindBuffer(GL_UNIFORM_BUFFER, ubo);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, 4 * std::min<size_t>(palette.size(), 16 * MAX_BONES), palette.data());
     glUniformMatrix4fv(uModel, 1, GL_FALSE, model);
@@ -663,6 +667,7 @@ void SkinRenderer::draw(const SkinnedModel& m, const float* model, const std::ve
     }
     glBindVertexArray(vaoOverride ? vaoOverride : m.vao);
     for (auto& g : bodyOnly ? m.bodyGroups : m.groups) {
+        if (g.part && !GorillaDamage::visible(g.part, detached)) continue;
         glBindTexture(GL_TEXTURE_2D, g.tex);
         bindMat(m, g.tex);
         if (g.ntex && normalMaps && !unlit) { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, g.ntex); glActiveTexture(GL_TEXTURE0); glUniform1f(uHasN, 1.f); }

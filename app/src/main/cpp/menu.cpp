@@ -301,7 +301,10 @@ bool Menu::init(const Archives& A, Mixer* mixer, Hud* h, const std::vector<std::
     static const char* LANG[2] = {"ru", "en"};
     for (int li = 0; li < 2; li++)
     for (const std::string& f : {std::string("data/localisation_unicode/") + LANG[li] + "/original/ui.uni", std::string("data/localisation_unicode/") + LANG[li] + "/redux_ui.uni",
-                                 std::string("data/localisation_unicode/") + LANG[li] + "/redux.uni"}) {
+                                 std::string("data/localisation_unicode/") + LANG[li] + "/redux.uni",
+                                 std::string("data/localisation_unicode/") + LANG[li] + "/original/checkpoints.uni",
+                                 std::string("data/localisation_unicode/") + LANG[li] + "/original/dlc1_checkpoints.uni",
+                                 std::string("data/localisation_unicode/") + LANG[li] + "/ps4.uni"}) {
         if (!A.read(f, d) || d.size() < 2) continue;
         size_t st = (d[0] == 0xFF && d[1] == 0xFE) ? 2 : 0;
         std::string t = utf16to8(d.data() + st, d.size() - st);
@@ -531,6 +534,13 @@ bool Menu::previewLook() const {
         page == 12 || (page >= lookPage && page < lookPage + 3));
 }
 
+int Menu::savedLevel() const {
+    if(campaign.chapter>=0 && campaign.chapter<hr::chapterCount)
+        for(int i=0;i<(int)levels.size();++i)
+            if(hr::chapterId(levels[i])==hr::chapterIds[campaign.chapter]) return i;
+    return -1;
+}
+
 void Menu::buildPages() {
     const bool canResume = !pages.empty() && !pages[0].items.empty() && pages[0].items[0].enabled;
     pages.clear();
@@ -545,12 +555,17 @@ void Menu::buildPages() {
     m.items[0].enabled = canResume;
     pages.push_back(m);
     const std::string on = T("вкл", "on"), off = T("выкл", "off"), back = T("Назад", "Back");
-    // 1 — вместо новой игры: отладочные тесты
+    // 1 — кампания, затем карты выживания.
     Page t; t.title = T("Выбор уровня", "Level select"); t.large = true;
     for (size_t i = 0; i < levels.size(); i++) {
-        std::string l = levels[i];
-        size_t e = l.find_last_of('/'), b = l.find_last_of('/', e - 1);
-        t.items.push_back({T("Уровень: ", "Level: ") + l.substr(b + 1, e - b - 1), 100 + (int)i});
+        std::string id=hr::chapterId(levels[i]);
+        std::string caption=str("levelname_"+id, str("RP_"+id,id.c_str()).c_str());
+        const size_t n=caption.find_first_not_of("IVX");
+        if(n!=std::string::npos && n>0 && (caption[n]=='.' || caption[n]==' ')) {
+            size_t first=caption.find_first_not_of(" .-",n);
+            if(first!=std::string::npos) caption.erase(0,first);
+        }
+        t.items.push_back({caption, 100 + (int)i});
     }
     t.items.push_back({back, 0});
     pages.push_back(t);
@@ -756,14 +771,27 @@ const Pcm* Menu::storyVoice(const std::string& reference) {
     if (slash != std::string::npos) key.erase(0, slash + 1);
     const auto mapped = voiceNames.find(key);
     if (mapped != voiceNames.end()) key = mapped->second;
+    // В событиях FMOD используется короткое имя, запись находится в потоковом банке.
+    if (key == "pda1") key = "dlc_pda_001_spike";
+    if (key == "pda2") key = "dlc_pda_002_spike_haven";
+    if (key == "pda3") key = "dlc_pda_003_haven";
     const char* bank = nullptr;
     if (key.rfind("lvl_", 0) == 0) bank = "vo";
+    else if (key.rfind("dlc_pda_", 0) == 0) bank = "dlc1_placeablevo_stream";
     else if (key.rfind("dlc_", 0) == 0) bank = "dlc1_vo";
-    else if (key.rfind("pda", 0) == 0) bank = "dlc1_placeablevo";
     if (!bank) return nullptr;
-    const std::string path = std::string(flags.lang ? "en/" : "ru/") + bank;
-    lib.open(*arch, {path});
-    return lib.get(path, key);
+    for (int lang=flags.lang ? 1 : 0; lang<2; ++lang) {
+        const std::string path = std::string(lang ? "en/" : "ru/") + bank;
+        if (!arch->has("data/sound/" + path + ".fsb")) continue;
+        lib.open(*arch,{path});
+        const Pcm* clip = lib.get(path,key);
+        if (!clip || clip->rate <= 0 || !clip->frames()) continue;
+        LOGI("voice: %s -> %s/%s %.2fs%s",reference.c_str(),path.c_str(),key.c_str(),
+             double(clip->frames())/clip->rate, lang && !flags.lang ? " (fallback)" : "");
+        return clip;
+    }
+    LOGI("voice: missing %s -> %s",reference.c_str(),key.c_str());
+    return nullptr;
 }
 
 void Menu::sfx(const Sfx& s, float vol) { if (mix && s.ok()) mix->play(s.pick(), vol); }
@@ -775,6 +803,7 @@ void Menu::play(const std::string& name, bool loop) {
 }
 
 void Menu::enter(bool canResume) {
+    finishSlider(); pageAge=0;
     if (!pages.empty() && !pages[0].items.empty()) pages[0].items[0].enabled = canResume;
     phase = Startup; page = 0; nextPage = -1; winAlpha = 0; hot = -1; pending = MenuAction();
     play("menu_machine_startup", false);
@@ -784,6 +813,7 @@ void Menu::enter(bool canResume) {
 }
 
 void Menu::showPage(int p) {
+    pageAge=0;
     page = p;
     size = pages[p].large ? 1 : 0;
     int prev = plate;
@@ -905,6 +935,7 @@ void Menu::activate(int id) {
         return;
     }
     if (to < 0 && pending.type == MenuAction::None) return;
+    if (screenPanel && to>=0 && pending.type==MenuAction::None) { switchOverlay(to); return; }
     nextPage = to;
     static const char* SMALL[3] = {"C_small_plate", "D_small_plate", "F_small"};
     static const char* LARGE[3] = {"C_large_platte", "E_large_platte", "A_large_platte"};
@@ -914,10 +945,10 @@ void Menu::activate(int id) {
 }
 
 MenuAction Menu::update(float dt) {
-    time += dt; hotT = std::max(0.f, hotT - dt);
+    time += dt; pageAge+=dt; hotT = std::max(0.f, hotT - dt);
     if (inMenu && mix && !musicVoice && musicState == 1 && music && !music->s.empty()) musicVoice = mix->play(music.get(), 0.6f, 0, true);
     if (bg && !bg->ready()) progress = bg->loadStep(*arch, 25); else progress = 1;
-    clipT += dt;
+    clipT += dt * (screenPanel && phase==Startup ? 3.f : screenPanel && phase!=Shown ? 2.f : 1.f);
     float len = clipLen(clip);
     bool done = !clip || (!clipLoop && clipT >= len);
     if (phase == Startup && done) {
@@ -953,6 +984,7 @@ MenuAction Menu::update(float dt) {
 }
 
 void Menu::finishSlider(int pointer) {
+    if(pointer<0 || pointer==previewPointer) previewPointer=-1;
     if (slider.pointer < 0 || (pointer >= 0 && pointer != slider.pointer)) return;
     const bool dirty = slider.dirty;
     slider = {};
@@ -980,11 +1012,24 @@ void Menu::tap(float x, float y, int pointer, float screenX) {
     if (phase != Shown) return;
     for (auto& h : hits) {
         if (x < h.x0 || x > h.x1 || y < h.y0 || y > h.y1) continue;
+        if (screenPanel && h.idx<0) {
+            if (h.idx==-2 && binding<0) { previewPointer=pointer; return; }
+            selectOverlay(h.idx);
+            return;
+        }
         const Item& it = pages[page].items[h.idx];
         if (!it.enabled) return;
         hot = h.idx; hotT = 0.25f;
         sfx(sHover, 14.f);
         if (it.kind == 1 && h.x1 > h.x0 && binding < 0) {
+            if (screenPanel) {
+                if (h.trackWidth>0 && x>=h.trackX-.06f*h.trackWidth && x<=h.trackX+1.06f*h.trackWidth) {
+                    slider.pointer=pointer; slider.page=page; slider.option=it.id;
+                    slider.start=screenX+h.trackX-x; slider.width=h.trackWidth;
+                    dragSlider(pointer,screenX);
+                } else if (x>h.trackX+h.trackWidth) activate(it.id);
+                return;
+            }
             const float scale = (h.x1 - h.x0) / .9f;
             const float wx = .05f + (x - h.x0) / scale;
             if (wx > .46f && wx < .8f) {
@@ -1004,10 +1049,10 @@ void Menu::tap(float x, float y, int pointer, float screenX) {
 }
 
 void Menu::hover(float x, float y) {
-    if (phase != Shown || slider.pointer >= 0) return;
+    if (phase != Shown || slider.pointer >= 0 || previewPointer>=0) return;
     for (auto& h : hits) {
         if (x < h.x0 || x > h.x1 || y < h.y0 || y > h.y1) continue;
-        if (!pages[page].items[h.idx].enabled) return;
+        if (h.idx>=0 && !pages[page].items[h.idx].enabled) return;
         if (hot != h.idx || hotT <= 0) sfx(sHover, 14.f);
         hot = h.idx; hotT = 1e6f;
         return;
@@ -1019,6 +1064,7 @@ void Menu::key(int k) {
     finishSlider();
     if (phase != Shown || pages.empty()) return;
     rayHot = false;
+    if(screenPanel) { overlayKey(k); return; }
     const auto& its = pages[page].items;
     int n = (int)its.size();
     if (k == 1 || k == 2) {
@@ -1066,7 +1112,10 @@ int Menu::pick(const float* o, const float* d, bool click, float* hitP) {
     return -1;
 }
 
+#include "menu_overlay.inc"
+
 void Menu::draw(int W, int H, const float* vrVP, const float* vrEye) {
+    screenPanel=!vrVP && !head && !panelFailed;
     glViewport(0, 0, vpW > 0 ? vpW : W, H);
     glClearColor(0.14f, 0.16f, 0.16f, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1144,6 +1193,7 @@ void Menu::draw(int W, int H, const float* vrVP, const float* vrEye) {
     if (afterScene && !vrVP) { afterScene(); glViewport(0, 0, vpW > 0 ? vpW : W, H); }
     // окно меню на пластине: плоскость 1x1 (Scale 0.29) или 3x2 (Scale 0.148), лицом к камере
     hits.clear(); lhits.clear(); plateOk = false;
+    if (screenPanel && winAlpha>.01f && page>=0 && page<(int)pages.size() && drawOverlay(W,H)) return;
     if (winAlpha > 0.01f && hud && page >= 0 && page < (int)pages.size()) {
         const Page& pg = pages[page];
         float ww = size ? 0.444f : 0.29f, wh = size ? 0.296f : 0.29f;
@@ -1472,6 +1522,11 @@ void Menu::drawFx(const float* VP, const float* eye) {
 }
 
 void Menu::destroy() {
+    if(panelProgram) glDeleteProgram(panelProgram);
+    if(panelVAO) glDeleteVertexArrays(1,&panelVAO);
+    if(panelVBO) glDeleteBuffers(1,&panelVBO);
+    panelProgram=panelVAO=panelVBO=0;
+    panelFailed=false;
     if (mix && ambVoice) mix->stopVoice(ambVoice);
     ambVoice = 0;
     if (mix && musicVoice) mix->stopVoice(musicVoice);

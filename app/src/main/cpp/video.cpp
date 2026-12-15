@@ -106,6 +106,7 @@ void VideoPlayer::run() {
     }
     AMediaFormat_delete(f);
     int in = 0, out = 0, dropped = 0;
+    auto lastOutput = std::chrono::steady_clock::now();
     bool inEos = false;
     while (!quit) {
         if (!inEos) {
@@ -126,7 +127,19 @@ void VideoPlayer::run() {
         }
         AMediaCodecBufferInfo info;
         ssize_t ob = AMediaCodec_dequeueOutputBuffer(c, &info, 2000);
-        if (ob < 0) continue;
+        if (ob < 0) {
+            if (ob != AMEDIACODEC_INFO_TRY_AGAIN_LATER && ob != AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED &&
+                ob != AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+                LOGI("video: codec output error %zd",ob);
+                break;
+            }
+            if (std::chrono::steady_clock::now() - lastOutput > std::chrono::seconds(5)) {
+                LOGI("video: H.264 stalled at %d/%d",in,out);
+                break;
+            }
+            continue;
+        }
+        lastOutput = std::chrono::steady_clock::now();
         if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) { AMediaCodec_releaseOutputBuffer(c, ob, false); break; }
         // кадры в порядке показа: n-й вышедший — момент n * frameDt
         if (!clockOn) startClock();   // время ролика (и звука) идёт с первого готового кадра
@@ -229,6 +242,9 @@ void VideoPlayer::draw(int W, int H, float alpha) {
 void VideoPlayer::close() {
     quit = true;
     if (th.joinable()) th.join();
+    if (serial) LOGI("video: presented %d, received %llu, replaced %llu", frames,
+                     (unsigned long long)serial,(unsigned long long)(serial-frames));
+    serial = shown = 0; frames = 0; clockOn = false; done = true;
     if (curEgl && pDestroyImage) pDestroyImage(eglGetCurrentDisplay(), (EGLImageKHR)curEgl);
     curEgl = nullptr;
     if (cur) AImage_delete(cur);

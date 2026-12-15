@@ -45,9 +45,11 @@ struct Ent {
     std::vector<float> poly; float height = 3;
     int blockType = 0;            // blocker.BlockType
     bool inside = false, once = false;
+    std::string liftFrom, liftTo; // trigger_lift_dirty_hack: парные кабины
     // spawnpoint: сколько врагов, сколько живы, при какой доле убитых OnRatioKilled
     int spawnTotal = 0, spawnAlive = 0, spawnDone = 0, spawnCount = 1, lifetime = 1, activations = 0;
     float ratio = 100; bool ratioFired = false, actor = false;
+    bool liftAgent = false;  // SpawnTemplate.Tags содержит "winda" (low3)
     // script_count_activates
     int counter = 0, need = 2; bool resetOnEnd = false;
     float offAt = -1;   // ActivateForTime
@@ -58,7 +60,9 @@ struct Ent {
     // original scripted dialogue/objective objects; text fields are localization keys
     bool story = false, storyLook = false, storyOnce = true, storyDone = false, storyHint = false;
     int storyKind = 0, hintId = -1; // 1 message, 2 briefing, 3 objective add, 4 objective update
-    std::string storyText, storyTitle, storyDesc, storyPortrait, storyVoice;
+    bool storyBriefing = false;
+    enum ObjectiveStatus { None, Available, Completed, Failed } objectiveStatus = None;
+    std::string storyText, storyTitle, storyDesc, storyPortrait, storyVoice, objectiveId;
     int fx = 0; float fxTtl = 10;   // 1 — искры fx_explodable_lightning (TimeToLive)
     std::string snd;              // soundemitter: SoundEventName (разово при включении)
     std::string aix; float aixW = 0, aixH = 0, aixAlpha = 1; bool adFallback = false;   // рекламный голо-экран: сцена Name и сетка GeometryName (WxH, м)
@@ -68,6 +72,7 @@ struct Ent {
     std::string extra;            // ExtraType: door, barrier, elevator...; "level_completed" — конец уровня
     std::string next;             // script_level_completed.NextLevel ("_quit" — конец игры)
     float useCd = 0;
+    bool upgradeMachine = false, liftButton = false, buttonDisabled = false;
     bool mesh = false;
     bool wantMesh = false;   // у объекта (или его шаблона) есть модель — дети-ореолы/лампы без неё не ставятся
     bool used = false;
@@ -88,7 +93,7 @@ public:
     void fire(int e, const std::string& ev);       // событие объекта: выполнить его список действий
     void call(int e, const std::string& func);     // функция над объектом
     void build(Level& lvl);                        // после Level::finish: коробки столкновений, связи animpath
-    void update(float dt, float* player, const float* eye = nullptr, const float* fwd = nullptr);   // player: ступни
+    void update(float dt, float* player, const float* eye = nullptr, const float* fwd = nullptr, float* yaw = nullptr);   // player: ступни, yaw в радианах
     // кнопка рядом с игроком (для значка «использовать»): индекс или -1
     int usable(const float* eye, const float* fwd) const;
     void use(int e);
@@ -97,9 +102,27 @@ public:
     bool pathAt(int id, float t, float* pos) const;   // точка animpath (мир) во время t
     std::function<void(int ent)> wakeCall;
     std::function<void(const Ent&)> storyCall;
+    // Условия взгляда храним только у соответствующих скриптов, не у каждого объекта.
+    struct LookHint {
+        int ent;
+        float minDist, maxDist, cosAngle, radius;
+        bool horizontal, trace, fromParent, keepBeyondRange;
+        bool visible = false;
+    };
+    std::vector<LookHint> lookHints;
+    int currentHint = -1, currentLook = -1; // контрольная точка маршрута и видимая подсказка независимы
+    float checkLookAt = 0, lookSince = 0;
     std::function<void(float amount, float dist, const float* pos)> shakeCall;          // IterateChildren("wakeup"): разбудить врагов точки   // on_activate / on_arrive / on_door_closed / forcegodown / forcegoup
 
     std::vector<Ent> ents;
+    // placeables/doors/door.nut. Храним только у корневых объектов door.
+    struct Door {
+        int owner=-1, controller=-1, area=-1, occluder=-1;
+        int openPath[2]={-1,-1}, closePath[2]={-1,-1}, button[2]={-1,-1};
+        float duration=1.5f, busyUntil=0;
+        bool open=false, enabled=false;
+    };
+    std::vector<Door> doors;
     Level* lvl = nullptr;
     // действия над физ. предметом (Game): Pin / SetImmortal / ApplyDamage / DestroySelf
     std::function<void(int phys, const std::string& func, float arg)> physCall;
@@ -117,14 +140,17 @@ private:
     struct Pending { float at; int ent; std::string func; int powerSource = -1; };
     void deliver(int target, const std::string& action, int powerSource);
     std::vector<Pending> pending;
+    std::vector<int> liftFloors; // ID динамических коробок кабин
     int callDepth = 0;
     void setActive(int e, bool on);
     void destroy(int e);
     void setVisible(int e, bool v);
-    void animStep(Ent& a, float dt);
+    void animStep(Ent& a, float dt, bool initializing = false);
+    void transferLift(int trigger, float* player, float* yaw);
+    void updateDoors(bool initialize = false);
     void goTo(int e, float v);                     // animpath.GoTo(v): к вершине v (дробное — между)
     void liftGo(int lift);
-    bool liftRef(int from, const std::string& path);   // ссылка на script_object лифта
+    bool liftRef(int from, const std::string& path, float delay = -1);   // ссылка на script_object лифта
     bool liftDoors(int lift, float to);
     void liftSnd(int lift, const char* path, bool on);
     void childrenOfType(int e, const std::string& type, bool on);

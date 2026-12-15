@@ -20,6 +20,7 @@ struct Material {
     bool blend = false;     // полупрозрачный (стекло и т.п.)
     bool skip = false;      // служебный: дождь, тени, коллизии
     bool decal = false;     // наклейка поверх стены — без столкновений
+    bool rainSurface = false; // authored outdoor road, paving or plaza
     // без столкновений игрока: PhysicsCollisionGroup 0 (кабели, туман, листва, вода), 3 (walkmesh ИИ),
     // 5 (no_collide), 6 (rain_block); служебные (skip) — тоже
     bool noCol = false;

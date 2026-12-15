@@ -216,6 +216,7 @@ void main(){
   vec3 n0 = n;
   float dc = length(vW - uCam);
   float envMask = 1.0;
+  float waterMask = 0.0;
   if (dc < HR_SPEC_FAR && (uHasN > 0.5 || uDetK.x + uDetK.y > 0.5)) {
     float near = 1.0 - smoothstep(HR_SPEC_NEAR, HR_SPEC_FAR, dc);   // детали гаснут к краю ближней зоны — без скачка
     vec2 duv = vUV * uDetUV.xy + uDetUV.zw * uTime;
@@ -234,7 +235,7 @@ void main(){
     if (tl > 1e-6) {
       T *= inversesqrt(tl);
       vec3 B = cross(n, T) * (vT.w > 0.5 ? 1.0 : -1.0);
-      n = normalize(T * tn.x + B * tn.y + n * tn.z);
+      n = normalize(mix(n,T * tn.x + B * tn.y + n * tn.z,near));
     }
     if (uHasN > 0.5) {
     gSpecK = d.b * 1.3 * uMatK.x * (1.0 - smoothstep(HR_SPEC_NEAR, HR_SPEC_FAR, dc));
@@ -245,11 +246,13 @@ void main(){
   gUnlit = uMatK.y;
   vec3 cubeColor = vec3(0.0);
   if (uEnvK.w > 0.5) {   // EnvReflection: reflect(viewDir, N).xzy — мир Z вверх, куб Y вверх
+    // Keep the material's specular mask after tangent-space shading fades out.
+    if((dc>=HR_SPEC_FAR || uHasN<0.5) && uMatK.z>0.5) envMask=texture(uNrm,uv).a;
     vec3 ne = normalize(mix(n0, n, uEnvK.y));
     cubeColor = texture(uEnv, reflect(normalize(vW - uCam), ne).xzy).rgb;
     vec3 e = pow(cubeColor, vec3(uEnvK.z)) * uEnvK.x;
     if (uMatK.w > 0.5) e = dot(e, vec3(0.299, 0.587, 0.114)) * c.rgb;
-    gEnv = e * envMask;
+    gEnv = e * envMask * (1.0-smoothstep(55.0,170.0,dc));
   }
   if (uEm.w > 0.5) gEmis = texture(uEmT, vUV * uEmUV.xy + uEmUV.zw * uTime).rgb * uEm.rgb;
   if (uFres.w > 0.0) gEmis += uFres.rgb * pow(1.0 - abs(dot(n, normalize(uCam - vW))), uFres.w);
@@ -279,6 +282,7 @@ void main(){
     vec2 pos = vW.xy;
     float basin = wetNoise(pos * 0.58) * 0.67 + wetNoise(mat2(1.9,1.4,-1.4,1.9) * pos) * 0.33;
     float pool = film * smoothstep(0.59, 0.70, basin + 0.27 * uWet.x);
+    waterMask = pool;
     c.rgb *= 1.0 - 0.13 * film - 0.23 * pool;
     if (pool > 0.001) {
       vec2 slope = 0.04 * n.xy;
@@ -305,7 +309,8 @@ void main(){
   float fog = 1.0 - exp(-uFogD * dc);
   lit = mix(lit, uFog, clamp(fog, 0.0, uFogM));
   if (uEnvK.w > 1.5) lit = gEnv; else if (uEnvK.w < -0.5) lit *= 0.15;   // отладка HR_NOENV=2: только отражение, прочее притушено
-  o = vec4(lit, uBlendA > 0.0 ? c.a*uBlendA : 1.0);
+  // The scene FBO stores inverse puddle coverage in opaque alpha for the SSR pass.
+  o = vec4(lit, uBlendA > 0.0 ? c.a*uBlendA : 1.0-waterMask);
 })";
 }
 
@@ -539,6 +544,11 @@ int Level::material(const Archives& A, const std::string& dir, const std::string
               lname.rfind("invis", 0) == 0 || lname.empty() || lname.find("blocker") != std::string::npos ||
               lname.find("trigger") != std::string::npos || lname.rfind("nav_", 0) == 0;
     if (water) mt.blend = true;
+    // Restrict procedural puddles to outdoor materials. Authored water keeps its own shader.
+    mt.rainSurface = lname.find("no_rain")==std::string::npos && (
+        lname.find("ground_hasel")!=std::string::npos || lname.find("_road_")!=std::string::npos ||
+        lname.find("_pav_")!=std::string::npos || lname.rfind("plac_",0)==0 ||
+        lname.rfind("rainplac_",0)==0 || lname.find("kaluza")!=std::string::npos);
     {
         int grp = props.count("PhysicsCollisionGroup") ? atoi(props["PhysicsCollisionGroup"].c_str()) : -1;
         mt.noCol = mt.skip || rainLayer || grp == 0 || grp == 3 || grp == 5 || grp == 6 || water || lname.find("floating_crap") != std::string::npos;
@@ -1311,8 +1321,9 @@ static bool sphereVisible(const float planes[6][4], const float* c, float r) {
 
 void Level::bindMat(const Material& mt) {
     glBindTexture(GL_TEXTURE_2D, mt.tex);
-    if (mt.ntex && normalMaps) { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, mt.ntex); glActiveTexture(GL_TEXTURE0); glUniform1f(uHasN, 1.f); }
-    else glUniform1f(uHasN, 0.f);
+    const bool useMask = mt.ntex && !mt.spec.empty() && mt.envTex && envMaps;
+    if (mt.ntex && (normalMaps || useMask)) { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, mt.ntex); glActiveTexture(GL_TEXTURE0); }
+    glUniform1f(uHasN, mt.ntex && normalMaps ? 1.f : 0.f);
     if (mt.etex) {
         GLuint frame = mt.etex;
         if (mt.emisFrames.size() > 1) {
@@ -1326,13 +1337,13 @@ void Level::bindMat(const Material& mt) {
     glUniform4fv(uBaseUV, 1, mt.baseUV);
     if (mt.emisUVOn) glUniform4fv(uEmUV, 1, mt.emisUV); else glUniform4f(uEmUV, mt.baseUV[0], mt.baseUV[1], mt.baseUV[2], mt.baseUV[3]);
     // z: маска отражения из альфы карты бликов (как specularMask.a); без карты бликов — 1
-    glUniform4f(uMatK, mt.specMul, mt.unlit ? 1.f : 0.f, (mt.ntex && normalMaps && !mt.spec.empty()) ? 1.f : 0.f, mt.envColored ? 1.f : 0.f);
+    glUniform4f(uMatK, mt.specMul, mt.unlit ? 1.f : 0.f, useMask ? 1.f : 0.f, mt.envColored ? 1.f : 0.f);
     {   // детали: цвет — всегда, нормаль — с настройкой карт нормалей
         bool dd = mt.dtex && details, dn = mt.dntex && normalMaps && details;
         if (dd) { glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, mt.dtex); }
         if (dn) { glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_2D, mt.dntex); }
         glActiveTexture(GL_TEXTURE0);
-        bool ground = !mt.blend && !mt.decal && !mt.unlit && mt.alphaRef <= 0.f && !mt.etex;
+        bool ground = mt.rainSurface && !mt.blend && !mt.decal && !mt.unlit && mt.alphaRef <= 0.f && !mt.etex;
         glUniform4f(uDetK, dd ? 1.f : 0.f, dn ? 1.f : 0.f, mt.detNScale, ground ? 1.f : 0.f);
         glUniform4fv(uDetUV, 1, mt.detUV);
     }

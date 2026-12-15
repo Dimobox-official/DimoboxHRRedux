@@ -1,6 +1,6 @@
 // HR Redux Mobile — экран загрузки уровня: интро-ролик + полоса из цифр. Автор: dimobox
 #include "loading.h"
-#include "music.h"
+#include "combatmusic.h"
 #include <android/log.h>
 #include <unistd.h>
 #include <algorithm>
@@ -78,7 +78,6 @@ void LoadScreen::quad(float x, float y, float w, float h, GLuint tex, float r, f
 void LoadScreen::begin(const Archives& A, Mixer* m, const std::string& level, int lang, bool intro) {
     bool mv = movie;   // ролик только для этого запуска (интро); end() гасит флаг — потом снова заставки уровней
     end();
-    prevPcm = pcm;
     mix = m; on = true; tapped = false; needTap = true; t = 0;
     movie = false;   // и после смерти: «Нажмите любую клавишу, чтобы продолжить»
     loadedT = -1; quit = false;
@@ -101,19 +100,36 @@ void LoadScreen::begin(const Archives& A, Mixer* m, const std::string& level, in
     else if (intro && !level.empty())
         for (const char* l : {LANG[lang ? 1 : 0], "en"}) {
             std::string p = std::string("data/cs/") + l + "/before_" + level + ".avi";
-            if (A.has(p)) { name = p; snd = "before_" + level; break; }
+            if (A.has(p)) { name = p; snd = level == "low3" ? "before_level3" : "before_" + level; break; }
         }
     if (name.empty()) {
         int k = rand() % 5;
         name = "data/cs/loading_" + std::to_string(k) + ".avi"; snd = "loading_" + std::to_string(k); loop = true;
     }
-    video.open(A, name, loop);
+    if (!loop && !mv) {
+        introPath = name; introSound = snd; english = lang != 0;
+        deferred = true;
+        LOGI("loading: preparing map before %s",name.c_str());
+        return;
+    }
+    startMedia(A,name,snd,loop);
+}
+
+void LoadScreen::startIntro(const Archives& A) {
+    if (!on || !deferred) return;
+    deferred = false;
+    startMedia(A,introPath,introSound,false);
+}
+
+void LoadScreen::startMedia(const Archives& A,const std::string& name,const std::string& snd,bool loop) {
+    mediaOpen = video.open(A,name,loop);
+    if (!mediaOpen || !mix) return;
     // звук ролика декодируется в фоне и стартует с текущего места ролика
     const Archives* ap = &A;
     audioTh = std::thread([this, ap, snd, loop]() {
-        std::vector<uint8_t> bank;
-        auto p = std::make_shared<Pcm>();
-        if (!mix || !ap->read("data/sound/gui_movie.fsb", bank)) return;
+        if (quit || !mix) return;
+        pcm.reset(new Pcm());
+        Pcm* p = pcm.get();
         // звук играет, пока декодируется: старт, как только готово на полсекунды дальше текущего места ролика
         auto tryStart = [&](size_t ready) {
             if (voice || quit || !video.started() || !p->frames()) return;
@@ -121,14 +137,12 @@ void LoadScreen::begin(const Archives& A, Mixer* m, const std::string& level, in
             if (loop) at = fmod(at, (double)p->frames());
             if (at + p->rate * 0.5 > ready && ready < p->frames()) return;
             if (at >= p->frames()) { voice = -1; return; }
-            pcm = p;
-            int v = mix->play(pcm.get(), 0.707f, 0, loop);   // Volume = 0.707 из data/cs/*.info
-            mix->seek(v, at);
+            int v = mix->playNarration(p, 0.707f, loop, at);   // старт и позиция под одним lock
+            if (!v) return;
             voice = v;
             LOGI("loading: звук %s с %.2f с", snd.c_str(), at / p->rate);
         };
-        if (!decodeFsbVorbis(bank, snd, *p, [&](size_t ready) { tryStart(ready); })) return;
-        bank.clear(); bank.shrink_to_fit();
+        if (!decodeFsbSampleFromArchive(*ap,"data/sound/gui_movie.fsb",snd,*p,false,tryStart,&quit)) return;
         for (int k = 0; k < 400 && !quit && !voice && !video.finished(); k++) { tryStart(p->frames()); usleep(10000); }
         if (voice < 0) voice = 0;
     });
@@ -142,18 +156,20 @@ void LoadScreen::beginMovie(const Archives& A, Mixer* m, const std::string& path
 bool LoadScreen::update(float dt, bool loaded) {
     if (!on) return false;
     t += dt;
-    video.update();
+    if (mediaOpen) video.update();
     if (!loaded) { tapped = false; return false; }
     if (loadedT < 0) loadedT = t;
     if (!needTap) return true;
-    return tapped || video.finished();
+    return tapped || !mediaOpen || video.finished();
 }
 
 void LoadScreen::draw(int W, int H, float progress, bool loaded, Font* font, float fontK, const std::string& contText) {
     glViewport(0, 0, W, H);
-    glClearColor(0, 0, 0, 1);
+    const bool title = levelIntro() && (!mediaOpen || !video.hasFrame());
+    if (title) glClearColor(.012f,.035f,.047f,1);
+    else glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    video.draw(W, H, 1.f);
+    if (mediaOpen) video.draw(W, H, 1.f);
     if (!prog || movie) return;
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glEnable(GL_BLEND);
     glUseProgram(prog); glBindVertexArray(vao);
@@ -184,6 +200,15 @@ void LoadScreen::draw(int W, int H, float progress, bool loaded, Font* font, flo
     quad(px + 0.015f * cw - lw, cy - lh * 0.5f, lw, lh, tGlow, 1, 1, 1, ga);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glBindVertexArray(0);
+    if (title && font && font->ok()) {
+        const float mat[16] = {2.f/fw,0,0,0, 0,2.f/fh,0,0, 0,0,1,0, -1,-1,0,1};
+        const float h = std::min(fh,fw*.85f);
+        const std::string label = "HARD RESET  /  REDUX";
+        const float logo = .085f*h*fontK;
+        const float size = logo * std::min(1.f,.78f*fw/std::max(1.f,font->width(label,logo)));
+        font->draw(mat,label,.5f*fw,.54f*fh+size*.5f,size,.85f,.96f,1.f,1.f,1);
+        font->draw(mat,english ? "Preparing level" : "Подготовка уровня",.5f*fw,.44f*fh,.034f*h*fontK,.29f,.83f,.92f,1.f,1);
+    }
     // дисклеймер: всегда, мелко, вверху справа
     if (font && font->ok() && !disc.empty()) {
         float th = 0.022f * fh * fontK;
@@ -205,17 +230,23 @@ void LoadScreen::draw(int W, int H, float progress, bool loaded, Font* font, flo
 
 void LoadScreen::end() {
     quit = true;
+    video.requestStop();
     if (audioTh.joinable()) audioTh.join();
-    if (mix && voice) mix->stopVoice(voice, 0.4f);
-    voice = 0;
+    // The decoder may have started playback immediately before observing quit.
+    // stopVoice(...,0) waits on the audio callback lock and leaves no fade
+    // reading this non-owning pointer. Only then may we release the buffer.
+    const int id = voice.exchange(0);
+    if (mix && id > 0) mix->stopVoice(id,0.f);
+    pcm.reset();
     video.close();
+    mediaOpen = deferred = false;
+    introPath.clear(); introSound.clear();
     on = false; movie = false;
 }
 
 void LoadScreen::destroy() {
     end();
     if (mix) mix->stopAll();
-    pcm.reset(); prevPcm.reset();
     GLuint t4[4] = {tBar, tCover, tGlow, tBulge};
     if (texOk) { glDeleteTextures(4, t4); glDeleteProgram(prog); glDeleteVertexArrays(1, &vao); }
     tBar = tCover = tGlow = tBulge = prog = vao = 0; texOk = false;
