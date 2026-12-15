@@ -1,6 +1,3 @@
-#include <android/log.h>
-#include <cstdlib>
-#include <cstdio>
 // HR Redux Mobile — столкновения. Автор: dimobox
 #include "collision.h"
 #include <algorithm>
@@ -13,10 +10,14 @@ static inline void cross3(const float* a, const float* b, float* r) {
     r[0] = a[1] * b[2] - a[2] * b[1]; r[1] = a[2] * b[0] - a[0] * b[2]; r[2] = a[0] * b[1] - a[1] * b[0];
 }
 
-void Collision::clear() { tris.clear(); owner.clear(); tag.clear(); grpOff.clear(); cellStart.clear(); cellItems.clear(); nx = ny = 0; boxes.clear(); }
+void Collision::clear() {
+    tris.clear(); owner.clear(); tag.clear(); grpOff.clear(); cellStart.clear(); cellItems.clear();
+    nx = ny = 0; boxes.clear(); stamp.clear(); stampId = 0;
+    curOwner = curTag = lastBox = lastOwner = lastTag = -1;
+}
 
 int Collision::addBox(const float* m, const float* mn, const float* mx) {
-    Box b;
+    Box b{};
     for (int k = 0; k < 3; k++) { b.lc[k] = (mn[k] + mx[k]) * 0.5f; b.le[k] = std::max(0.02f, (mx[k] - mn[k]) * 0.5f); }
     boxes.push_back(b);
     setBox((int)boxes.size() - 1, m);
@@ -41,33 +42,41 @@ void Collision::setBox(int id, const float* m) {
     }
 }
 
+// Проверка одного треугольника, общая для статических и подвижных поверхностей.
+// Допуск по барицентрическим координатам закрывает щели на общих рёбрах.
+static bool rayTriangle(const float* p, const float* o, const float* d, float& t, float* n) {
+    float z1 = o[2] + d[2]*t;
+    float lo = std::min(o[2], z1), hi = std::max(o[2], z1);
+    if ((p[2] < lo && p[5] < lo && p[8] < lo) || (p[2] > hi && p[5] > hi && p[8] > hi)) return false;
+    float e1[3], e2[3], pv[3], tv[3], qv[3];
+    sub3(p + 3, p, e1); sub3(p + 6, p, e2);
+    cross3(d, e2, pv);
+    float det = dot3(e1, pv);
+    if (fabsf(det) < 1e-9f) return false;
+    float inv = 1.f / det;
+    sub3(o, p, tv);
+    float u = dot3(tv, pv) * inv;
+    if (u < -1e-6f || u > 1.000001f) return false;
+    cross3(tv, e1, qv);
+    float v = dot3(d, qv) * inv;
+    if (v < -1e-6f || u + v > 1.000001f) return false;
+    float tt = dot3(e2, qv) * inv;
+    if (!(tt > 0.001f && tt <= t)) return false;
+    t = tt;
+    float nn[3]; cross3(e1, e2, nn);
+    float l = sqrtf(dot3(nn, nn));
+    if (dot3(nn, d) > 0) l = -l;
+    for (int k = 0; k < 3; k++) n[k] = nn[k] / l;
+    return true;
+}
+
 bool Collision::rayBox(const Box& b, const float* o, const float* d, float maxT, float& t, float* n) const {
     if (b.wt.empty()) return rayAabb(b, o, d, maxT, t, n, false);
     float tb;
     if (!rayAabb(b, o, d, maxT, tb, n, true)) return false;   // луч не задевает габарит
     bool hit = false; t = maxT;
-    for (size_t i = 0; i + 8 < b.wt.size(); i += 9) {
-        const float* p = &b.wt[i];
-        float e1[3], e2[3], pv[3], tv[3], qv[3];
-        sub3(p + 3, p, e1); sub3(p + 6, p, e2);
-        cross3(d, e2, pv);
-        float det = dot3(e1, pv);
-        if (fabsf(det) < 1e-9f) continue;
-        float inv = 1.f / det;
-        sub3(o, p, tv);
-        float u = dot3(tv, pv) * inv;
-        if (u < 0 || u > 1) continue;
-        cross3(tv, e1, qv);
-        float v = dot3(d, qv) * inv;
-        if (v < 0 || u + v > 1) continue;
-        float tt = dot3(e2, qv) * inv;
-        if (tt > 0.001f && tt < t) {
-            t = tt; hit = true;
-            float nn[3]; cross3(e1, e2, nn);
-            float l = sqrtf(dot3(nn, nn));
-            if (l > 1e-9f) { if (dot3(nn, d) > 0) l = -l; for (int k = 0; k < 3; k++) n[k] = nn[k] / l; }
-        }
-    }
+    for (size_t i = 0; i + 8 < b.wt.size(); i += 9)
+        if (rayTriangle(&b.wt[i], o, d, t, n)) hit = true;
     return hit;
 }
 
@@ -80,7 +89,7 @@ bool Collision::rayAabb(const Box& b, const float* o, const float* d, float maxT
             float ta = (e - b.e[a]) / f, tb = (e + b.e[a]) / f;
             float s = -1;   // вход через грань -ось
             if (ta > tb) { std::swap(ta, tb); s = 1; }
-            if (ta > t0) { t0 = ta; ax = a; sg = s; }
+            if (ta >= t0) { t0 = ta; ax = a; sg = s; }
             if (tb < t1) t1 = tb;
             if (t0 > t1) return false;
         } else if (fabsf(e) > b.e[a]) return false;
@@ -146,7 +155,7 @@ int Collision::boxUnder(float x, float y, float zTop, float zMin) const {
         const Box& b = boxes[i];
         if (!b.on) continue;
         float o[3] = {x, y, zTop}, d[3] = {0, 0, -1}, t, n[3];
-        if (rayBox(b, o, d, zTop - zMin, t, n) && n[2] >= 0.45f && zTop - t > bz) { bz = zTop - t; best = (int)i; }
+        if (rayBox(b, o, d, zTop - zMin, t, n) && n[2] >= 0.45f && (best < 0 || zTop - t > bz)) { bz = zTop - t; best = (int)i; }
     }
     return best;
 }
@@ -156,7 +165,7 @@ bool Collision::groundBelow(float x, float y, float zTop, float zMin, float& zHi
     for (auto& b : boxes) {
         if (!b.on) continue;
         float o[3] = {x, y, zTop}, d[3] = {0, 0, -1}, t, n[3];
-        if (rayBox(b, o, d, zTop - zMin, t, n) && n[2] >= 0.45f && zTop - t > zHit) { zHit = zTop - t; nz = n[2]; hit = true; }
+        if (rayBox(b, o, d, zTop - zMin, t, n) && n[2] >= 0.45f && (!hit || zTop - t > zHit)) { zHit = zTop - t; nz = n[2]; hit = true; }
     }
     if (!nx) return hit;
     int cx0, cy0, cx1, cy1;
@@ -164,15 +173,17 @@ bool Collision::groundBelow(float x, float y, float zTop, float zMin, float& zHi
     for (uint32_t k = cellStart[(size_t)cy0 * nx + cx0]; k < cellStart[(size_t)cy0 * nx + cx0 + 1]; k++) {
         if (triOff(cellItems[k])) continue;
         const float* p = &tris[cellItems[k] * 9];
-        // проекция на XY: барицентрические координаты точки (x,y)
-        float ax = p[0], ay = p[1], bx = p[3], by = p[4], cx = p[6], cy = p[7];
-        float den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-        if (fabsf(den) < 1e-9f) continue;
-        float l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / den;
-        float l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / den;
-        float l3 = 1 - l1 - l2;
-        if (l1 < 0 || l2 < 0 || l3 < 0) continue;
-        float z = l1 * p[2] + l2 * p[5] + l3 * p[8];
+        if ((p[2] < zHit && p[5] < zHit && p[8] < zHit) ||
+            (p[2] > zTop && p[5] > zTop && p[8] > zTop)) continue;
+        // Площади считаем независимо. На общем ребре 1 - l1 - l2 в float
+        // могло дать отрицательное число сразу у обеих половин пола.
+        const double ax = double(p[0])-x, ay = double(p[1])-y, bx = double(p[3])-x;
+        const double by = double(p[4])-y, cx = double(p[6])-x, cy = double(p[7])-y;
+        const double a = bx*cy - by*cx, b = cx*ay - cy*ax, c = ax*by - ay*bx;
+        if ((a < 0 || b < 0 || c < 0) && (a > 0 || b > 0 || c > 0)) continue;
+        const double den = a+b+c;
+        if (std::abs(den) < 1e-9) continue;
+        float z = float((a*p[2] + b*p[5] + c*p[8]) / den);
         if (z > zTop || z < zHit) continue;
         float e1[3], e2[3], n[3];
         sub3(p + 3, p, e1); sub3(p + 6, p, e2); cross3(e1, e2, n);
@@ -292,7 +303,7 @@ void Player::update(const Collision& col, float dt, const float* wish, bool run,
     float total[3] = {vel[0] * dt, vel[1] * dt, vel[2] * dt};
     float len = sqrtf(dot3(total, total));
     int steps = std::max(1, (int)ceilf(len / 0.15f));
-    bool grounded = false;
+    bool grounded = onGround;
     // тело — три сферы выше ступенек; ступеньки и пол — луч вниз
     const float hs[3] = {step + radius, 1.05f, 1.75f - radius};
     auto resolve = [&](float* p, float* v) {
@@ -307,6 +318,8 @@ void Player::update(const Collision& col, float dt, const float* wish, bool run,
             }
     };
     for (int s = 0; s < steps; s++) {
+        const bool wasGrounded = grounded;
+        grounded = false;  // для прыжка важна опора в конце движения, а не в начале кадра
         float d[3] = {total[0] / steps, total[1] / steps, total[2] / steps};
         float p0[3] = {pos[0], pos[1], pos[2]};
         for (int i = 0; i < 3; i++) pos[i] += d[i];
@@ -315,7 +328,7 @@ void Player::update(const Collision& col, float dt, const float* wish, bool run,
         // Автоподъём: пробуем опору на целевой позиции и проверяем там всё тело. Это работает по коллизии
         // текущего уровня, поэтому одинаково обрабатывает лестницы и небольшие перепады на любой карте.
         float want = sqrtf(d[0] * d[0] + d[1] * d[1]);
-        if ((onGround || grounded) && want > 1e-4f && vel[2] <= 0.5f) {
+        if (wasGrounded && want > 1e-4f && vel[2] <= 0.5f) {
             const float dx = d[0] / want, dy = d[1] / want;
             const float progress = (pos[0] - p0[0]) * dx + (pos[1] - p0[1]) * dy;
             if (progress < want * 0.85f) {
@@ -345,7 +358,7 @@ void Player::update(const Collision& col, float dt, const float* wish, bool run,
                 }
             }
         }
-        float reach = (onGround || grounded) ? step : 0.02f;   // прилипание к полу на спусках и ступеньках
+        float reach = (wasGrounded || grounded) ? step : 0.02f;   // прилипание к полу на спусках и ступеньках
         // опора — пятно стоп (центр и 4 точки вокруг), а не один луч: на ступеньку встаём, как только до неё дотянулась
         // «нога»; иначе тело упиралось в следующий подступенок раньше, чем центр доходил до края ступени
         if (vel[2] <= 0.5f) {
@@ -356,6 +369,23 @@ void Player::update(const Collision& col, float dt, const float* wish, bool run,
                 if (col.groundBelow(pos[0] + f[0], pos[1] + f[1], pos[2] + step, pos[2] - reach, gz, gn) && gz > best) { best = gz; any = true; }
             }
             if (any) {
+                // Опора под краем стопы может поднять игрока уже после resolve.
+                // Проверяем подъём головы в двух точках, чтобы не перескочить
+                // тонкое перекрытие даже при шаге выше радиуса сферы.
+                if (wasGrounded && best > p0[2] + 0.005f) {
+                    bool blocked = false;
+                    for (int j = 1; j <= 2; ++j) {
+                        float z = p0[2] + hs[2] + (best - p0[2]) * (j*0.5f);
+                        float head[3] = {pos[0], pos[1], z}, n[3];
+                        if (col.pushSphere(head, radius, n) && head[2] < z - 0.001f) { blocked = true; break; }
+                    }
+                    if (blocked) {
+                        memcpy(pos, p0, sizeof(p0));
+                        vel[0] = vel[1] = vel[2] = 0;
+                        grounded = true;
+                        break;
+                    }
+                }
                 pos[2] = best; grounded = true;
                 if (vel[2] < 0) vel[2] = 0;
             }
@@ -366,61 +396,52 @@ void Player::update(const Collision& col, float dt, const float* wish, bool run,
 
 bool Collision::raycast(const float* o, const float* d, float maxT, float& tHit) const {
     bool h1 = rayTris(o, d, maxT, tHit);
-    lastBox = -1;
+    if (maxT <= 0) return false;
     for (size_t i = 0; i < boxes.size(); i++) {
         if (!boxes[i].on) continue;
         float t, n[3];
-        if (rayBox(boxes[i], o, d, h1 ? tHit : maxT, t, n) && (!h1 || t < tHit)) { tHit = t; h1 = true; memcpy(hitN, n, 12); lastBox = (int)i; }
+        if (rayBox(boxes[i], o, d, tHit, t, n) && (!h1 || t < tHit)) {
+            tHit = t; h1 = true; memcpy(hitN, n, 12); lastBox = (int)i; lastOwner = lastTag = -1;
+        }
     }
     return h1;
 }
 
 bool Collision::rayTris(const float* o, const float* d, float maxT, float& tHit) const {
-    tHit = maxT; lastOwner = -1;
-    if (!nx) return false;
+    tHit = maxT;
+    lastBox = lastOwner = lastTag = -1;
+    if (!nx || maxT <= 0) return false;
     if (++stampId == 0) { std::fill(stamp.begin(), stamp.end(), 0); stampId = 1; }
-    float hxy = sqrtf(d[0] * d[0] + d[1] * d[1]);
-    float stepT = hxy > 1e-4f ? cell * 0.5f / hxy : maxT;
-    tHit = maxT; bool hit = false;
-    int lastCell = -1;
-    for (float t0 = 0; t0 <= maxT + stepT; t0 += stepT) {
-        float t = std::min(t0, maxT);
-        if (hit && t - stepT > tHit) break;
-        float x = o[0] + d[0] * t, y = o[1] + d[1] * t;
-        int cx0, cy0, cx1, cy1;
-        cellRange(x - 0.01f, y - 0.01f, x + 0.01f, y + 0.01f, cx0, cy0, cx1, cy1);
-        for (int cy = cy0; cy <= cy1; cy++) for (int cx = cx0; cx <= cx1; cx++) {
-            int ci = cy * nx + cx;
-            if (ci == lastCell) continue;
-            for (uint32_t k = cellStart[ci]; k < cellStart[ci + 1]; k++) {
-                uint32_t ti = cellItems[k];
-                if (stamp[ti] == stampId) continue;
-                stamp[ti] = stampId;
-                if (triOff(ti)) continue;
-                const float* p = &tris[ti * 9];
-                float e1[3], e2[3], pv[3], tv[3], qv[3];
-                sub3(p + 3, p, e1); sub3(p + 6, p, e2);
-                cross3(d, e2, pv);
-                float det = dot3(e1, pv);
-                if (fabsf(det) < 1e-9f) continue;
-                float inv = 1.f / det;
-                sub3(o, p, tv);
-                float u = dot3(tv, pv) * inv;
-                if (u < 0 || u > 1) continue;
-                cross3(tv, e1, qv);
-                float v = dot3(d, qv) * inv;
-                if (v < 0 || u + v > 1) continue;
-                float tt = dot3(e2, qv) * inv;
-                if (tt > 0.001f && tt < tHit) {
-                    tHit = tt; hit = true; lastOwner = owner[ti]; lastTag = tag[ti];
-                    float nn[3]; cross3(e1, e2, nn);
-                    float l = sqrtf(dot3(nn, nn));
-                    if (l > 1e-9f) { if (dot3(nn, d) > 0) l = -l; for (int k = 0; k < 3; k++) hitN[k] = nn[k] / l; }
-                }
+
+    // DDA: идём к ближайшей границе ячейки. Фиксированный шаг в пол-ячейки
+    // пропускал короткие пересечения у углов, в том числе у тонких стен.
+    int x, y, endX, endY;
+    cellRange(o[0], o[1], o[0]+d[0]*maxT, o[1]+d[1]*maxT, x, y, endX, endY);
+    const int sx = d[0] > 0 ? 1 : -1, sy = d[1] > 0 ? 1 : -1;
+    const double dx = x == endX ? 0 : double(cell)/fabsf(d[0]);
+    const double dy = y == endY ? 0 : double(cell)/fabsf(d[1]);
+    double tx = x == endX ? 0 : (double(ox) - o[0] + (x + (sx>0))*double(cell))/d[0];
+    double ty = y == endY ? 0 : (double(oy) - o[1] + (y + (sy>0))*double(cell))/d[1];
+    bool hit = false;
+    for (;;) {
+        int ci = y*nx+x;
+        for (uint32_t k = cellStart[ci]; k < cellStart[ci+1]; k++) {
+            uint32_t ti = cellItems[k];
+            if (stamp[ti] == stampId) continue;
+            stamp[ti] = stampId;
+            if (triOff(ti)) continue;
+            if (rayTriangle(&tris[ti*9], o, d, tHit, hitN)) {
+                hit = true; lastOwner = owner[ti]; lastTag = tag[ti];
             }
-            lastCell = ci;
         }
-        if (t >= maxT) break;
+        if (x == endX && y == endY) break;
+        if (x != endX && (y == endY || tx <= ty)) {
+            if (hit && tx > tHit) break;
+            x += sx; tx += dx;
+        } else {
+            if (hit && ty > tHit) break;
+            y += sy; ty += dy;
+        }
     }
     return hit;
 }

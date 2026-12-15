@@ -5,6 +5,7 @@
 #include <android/log.h>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include "third_party/squirrel/sqstdmath.h"
 #include "third_party/squirrel/sqstdstring.h"
@@ -170,6 +171,18 @@ static void compileError(HSQUIRRELVM, const SQChar* desc, const SQChar* src, SQI
 // Типы движка, которые нужны файлам данных. Неизвестные глобальные имена отдают заглушку,
 // чтобы шаблоны с вызовами движка (::QDamageInfo(...) и т.п.) всё равно читались как данные.
 static const char* PRELUDE = R"(
+// Численные константы из main/common/const.nut нужны уже при загрузке таблиц.
+// Без PIHALF вместо числа возвращалась заглушка, и всё выражение PIHALF * 0.75 падало.
+::PIHALF <- ::PI * 0.5;
+::PIDIV4 <- ::PI * 0.25;
+::DEG2RAD <- ::PI / 180.0;
+::RAD2DEG <- 180.0 / ::PI;
+::SQRT2 <- ::sqrt(2.0);
+::SQRT2DIV2 <- ::SQRT2 * 0.5;
+::COS30 <- ::sqrt(3.0) * 0.5;
+::COS45 <- ::SQRT2DIV2;
+::COS60 <- 0.5;
+::GRAVITY <- 9.81;
 class Vector {
   x = 0.0; y = 0.0; z = 0.0;
   constructor(...) { if (vargc > 0) x = vargv[0].tofloat(); if (vargc > 1) y = vargv[1].tofloat(); if (vargc > 2) z = vargv[2].tofloat(); }
@@ -210,6 +223,7 @@ bool Scripts::init() {
 void Scripts::shutdown() { if (v) sq_close(v); v = nullptr; }
 
 SqVal Scripts::runData(const std::string& source, const std::string& name) {
+    static const bool trace = std::getenv("HR_SCRIPTLOG") != nullptr;
     SQInteger top = sq_gettop(v);
     SqVal r;
     if (SQ_SUCCEEDED(sq_compilebuffer(v, source.c_str(), (SQInteger)source.size(), name.c_str(), SQTrue))) {
@@ -217,11 +231,12 @@ SqVal Scripts::runData(const std::string& source, const std::string& name) {
         if (SQ_SUCCEEDED(sq_call(v, 1, SQTrue, SQTrue))) {
             HSQOBJECT x; sq_getstackobj(v, -1, &x);
             r = SqVal(v, x);
+            if (trace) LOGI("sq data ok: %s (%s, %d)", name.c_str(), r.isTable() ? "table" : r.isArray() ? "array" : r.valid() ? "value" : "null", r.size());
         } else {
             static int nErr = 0;
             sq_getlasterror(v);
             const SQChar* e = nullptr;
-            if (nErr++ < 40) { if (SQ_SUCCEEDED(sq_getstring(v, -1, &e)) && e) LOGE("sq run %s: %s", name.c_str(), e); else LOGE("sq run %s: ошибка", name.c_str()); }
+            if (trace || nErr++ < 40) { if (SQ_SUCCEEDED(sq_getstring(v, -1, &e)) && e) LOGE("sq run %s: %s", name.c_str(), e); else LOGE("sq run %s: ошибка", name.c_str()); }
         }
     }
     sq_settop(v, top);

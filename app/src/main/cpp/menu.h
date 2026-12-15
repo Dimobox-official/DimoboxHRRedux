@@ -36,6 +36,54 @@ struct DebugFlags { bool god = false, infAmmo = false, noEnemies = false; float 
                         0.7f;
 #endif
                      bool bloom = true; int dist = 1; bool dlights = true; int fx = 1; bool flares = true; bool cardboard = false;
+                     int shadowMode = 2, targetFps = 0;
+                     bool detail = true, reflection = true, grain = true, vignette = true;
+                     float sharpness = 0, exposure = 1, saturation = 1;
+                     float wetness = 0, ripple = .5f, reflectGain = 1, drops = 0, glow = 1;
+                     float ao = 0, ssr = 0;
+                     bool fxaa = false;
+                     bool texUpscale = false, vsync = true, lowCostWet = false;
+                     int aniso = 1, fpsLimit = 0;
+                     float contrast = 1.f, vignetteAmount = 0.f;
+                     float cameraBob = 1.f, cameraRoll = 1.f, cameraShake = 1.f, cameraSpeedFov = 1.f;
+                     void resetGraphics() {
+                         // Keep input, gameplay, camera and headset settings intact.
+                         const DebugFlags defaults{};
+                         nmaps = defaults.nmaps; rscale = defaults.rscale; bloom = defaults.bloom;
+                         dist = defaults.dist; dlights = defaults.dlights; fx = defaults.fx; flares = defaults.flares;
+                         shadowMode = defaults.shadowMode; targetFps = defaults.targetFps;
+                         detail = defaults.detail; reflection = defaults.reflection;
+                         grain = defaults.grain; vignette = defaults.vignette;
+                         sharpness = defaults.sharpness; exposure = defaults.exposure; saturation = defaults.saturation;
+                         wetness = defaults.wetness; ripple = defaults.ripple; reflectGain = defaults.reflectGain;
+                         drops = defaults.drops; glow = defaults.glow; ao = defaults.ao; ssr = defaults.ssr;
+                         fxaa = defaults.fxaa; contrast = defaults.contrast; vignetteAmount = defaults.vignetteAmount;
+                         texUpscale = defaults.texUpscale; vsync = defaults.vsync;
+                         aniso = defaults.aniso; fpsLimit = defaults.fpsLimit;
+                         lowCostWet = false;
+                     }
+                     void atomPreset() {
+                         preset(0); lowCostWet = true; reflection = true;
+                         wetness = .65f; ripple = 0.f;
+                     }
+                     void rainPreset() {
+                         preset(2); wetness=.78f; ripple=.7f; reflectGain=1.15f; drops=.42f;
+                         sharpness=.2f; ao=.55f; ssr=.5f; exposure=1.15f;
+                         fxaa = true; contrast = 1.03f; vignetteAmount = .12f;
+                     }
+                     void preset(int i) {
+                         lowCostWet = false;
+                         fxaa = false; contrast = 1.f; vignetteAmount = 0.f;
+                         texUpscale = i == 2; aniso = i == 2 ? 8 : 1;
+                         rscale = i == 0 ? 0.6f : i == 1 ? 0.8f : 1.f;
+                         ao = i == 2 ? .35f : 0; ssr = 0;
+                         dist = i; shadowMode = i == 0 ? 0 : i == 1 ? 1 : 3;
+                         targetFps = i == 0 ? 30 : i == 1 ? 60 : 0;
+                         fx = i > 0; bloom = nmaps = dlights = flares = detail = reflection = i > 0;
+                         vignette = i > 0; grain = false; sharpness = i == 1 ? .3f : 0.f;
+                         exposure = saturation = 1;
+                         wetness = drops = 0; reflectGain = glow = 1; ripple = .5f;
+                     }
                      float cbIpd = 69.f, cbLens = 0.3f, cbFov = 90.f; };   // Cardboard: расстояние между линзами (мм), сила коррекции линз, обзор   // cardboard — VR-режим телефона (очки Cardboard)
 
 class Menu {

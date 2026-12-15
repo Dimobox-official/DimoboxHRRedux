@@ -8,6 +8,11 @@
 #include <cstring>
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "HRMobile", __VA_ARGS__)
 
+static bool traceScripts() {
+    static const bool enabled = std::getenv("HR_SCRIPTLOG") != nullptr;
+    return enabled;
+}
+
 static void mulM(const float* a, const float* b, float* r) {
     float t[16];
     for (int c = 0; c < 4; c++) for (int i = 0; i < 4; i++)
@@ -106,13 +111,15 @@ void World::fire(int e, const std::string& ev) {
     if (e < 0 || e >= (int)ents.size()) return;
     auto it = ents[e].ev.find(ev);
     if (it == ents[e].ev.end()) return;
+    if (traceScripts()) LOGI("event %.3f #%d %s.%s actions=%zu", time, e, ents[e].name.c_str(), ev.c_str(), it->second.size());
     std::vector<EntAct> acts = it->second;   // копия: действия могут менять объекты
     for (auto& a : acts) {
         int t = find(e, a.obj);
         // ".имя" / "..имя" из вложенного объекта (двери лифта -> .on_door_closed у самого лифта): ищем и у предков
         for (int up = ents[e].parent, k = 0; t < 0 && !a.obj.empty() && a.obj[0] == '.' && up >= 0 && k < 4; up = ents[up].parent, k++) t = find(up, a.obj);
         if (t < 0 && liftRef(e, a.obj)) continue;   // on_activate/on_arrive/... лифта (script_object из lift.nut — не создаются)
-        if (t < 0) { if (unknownFuncs++ < 30) LOGI("world: %s.%s — нет объекта '%s'", ents[e].name.c_str(), ev.c_str(), a.obj.c_str()); continue; }
+        if (t < 0) { if (unknownFuncs++ < 30 || traceScripts()) LOGI("world: %s.%s — нет объекта '%s' (%s)", ents[e].name.c_str(), ev.c_str(), a.obj.c_str(), a.func.c_str()); continue; }
+        if (traceScripts()) LOGI("event link #%d -> #%d %s delay=%.3f %s", e, t, a.obj.c_str(), a.delay, a.func.empty() ? "Activate()" : a.func.c_str());
         if (a.delay > 0) pending.push_back({time + a.delay, t, a.func});
         else call(t, a.func);
     }
@@ -128,13 +135,17 @@ static bool argBool(const std::string& f) {
 
 void World::call(int e, const std::string& fn) {
     if (e < 0 || e >= (int)ents.size()) return;
-    if (ents[e].destroyed || callDepth >= 48) return;
+    if (ents[e].destroyed || callDepth >= 48) {
+        if (traceScripts()) LOGI("call skipped %.3f #%d %s (%s) %s", time, e, ents[e].name.c_str(), ents[e].destroyed ? "destroyed" : "recursion", fn.c_str());
+        return;
+    }
     struct CallScope { int& depth; ~CallScope() { --depth; } } scope{callDepth};
     ++callDepth;
     std::string f = fn;
     size_t start = f.find_first_not_of(" \t\r\n");
     f.erase(0, start);
     Ent& E = ents[e];
+    if (traceScripts()) LOGI("call %.3f #%d %s %s", time, e, E.name.c_str(), f.empty() ? "Activate()" : f.c_str());
     if (f.empty() || f.rfind("Activate(", 0) == 0) setActive(e, true);
     else if (f.rfind("Deactivate(", 0) == 0) setActive(e, false);
     else if (f.rfind("DestroySelf(", 0) == 0) destroy(e);
@@ -179,10 +190,25 @@ void World::call(int e, const std::string& fn) {
         }
         if (best >= 0 && storyCall) { Ent& H = ents[best]; H.storyDone = H.storyOnce; storyCall(H); }
     }
+    else if (f.rfind("SetPrivateVal(", 0) == 0) {
+        // Логические флаги для проверок GetPrivateVal в ScriptActivate.
+        size_t begin = f.find('"'), end = begin == std::string::npos ? begin : f.find('"', begin + 1);
+        size_t comma = f.find(',', end), close = f.find(')', comma);
+        if (close != std::string::npos) {
+            std::string key = f.substr(begin + 1, end - begin - 1);
+            for (char& c : key) c = (char)tolower((unsigned char)c);
+            std::string val = f.substr(comma + 1, close - comma - 1);
+            val.erase(std::remove_if(val.begin(), val.end(), [](unsigned char c) { return isspace(c); }), val.end());
+            if (val == "true" || val == "1") { E.priv.insert(key); return; }
+            if (val == "false" || val == "0" || val == "null") { E.priv.erase(key); return; }
+        }
+        if (unknownFuncs++ < 40 || traceScripts()) LOGI("world: %s — неизвестное значение '%s'", E.name.c_str(), f.c_str());
+    }
     else if (f.rfind("IterateChildren(", 0) == 0 || f.find("q_squadManager") != std::string::npos
              || f.rfind("SetBlinking(", 0) == 0 || f.rfind("SetShadowState(", 0) == 0 || f.rfind("IgnoreParentShadowcaster(", 0) == 0
-             || f.rfind("SetPrivateVal(", 0) == 0 || f.rfind("SetTarget(", 0) == 0) {}
-    else if (unknownFuncs++ < 40) LOGI("world: %s — функция '%s' не поддержана", E.name.c_str(), f.c_str());
+             || f.rfind("SetTarget(", 0) == 0) {
+        if (traceScripts()) LOGI("call unsupported %.3f #%d %s %s", time, e, E.name.c_str(), f.c_str());
+    } else if (unknownFuncs++ < 40 || traceScripts()) LOGI("world: %s — функция '%s' не поддержана", E.name.c_str(), f.c_str());
 }
 
 void World::setActive(int e, bool on) {
@@ -207,12 +233,16 @@ void World::setActive(int e, bool on) {
     }
     if (on && E.script) {   // ScriptActivate: защиты PrivateVal у владельца, затем вызовы по порядку
         int ow = E.parent >= 0 ? E.parent : e;
-        for (auto& g : E.sguard) if (ents[ow].priv.count(g)) return;
+        for (auto& g : E.sguard) if (ents[ow].priv.count(g)) {
+            if (traceScripts()) LOGI("script guard #%d %s blocked by #%d %s", e, E.name.c_str(), ow, g.c_str());
+            return;
+        }
         for (auto& s : E.sset) ents[ow].priv.insert(s);
         std::vector<EntAct> acts = E.sacts;
         for (auto& a : acts) {
             int t = find(ow, a.obj); if (t < 0) t = find(e, a.obj);
             if (t >= 0 && t != e) call(t, a.func);
+            else if (traceScripts()) LOGI("script skipped #%d %s target '%s' %s (%s)", e, E.name.c_str(), a.obj.c_str(), a.func.c_str(), t < 0 ? "missing" : "self");
         }
         return;
     }
@@ -221,6 +251,16 @@ void World::setActive(int e, bool on) {
     bool was = E.active;
     E.active = on;
     if (on && E.extra == "level_completed" && !levelDone) {
+        // Финал dlc1_boss_arena задаёт OutroObject вместо NextLevel.
+        // Без него обработчик пустого NextLevel отправлял игрока на следующую карту.
+        if (E.next.empty() && !E.outro.empty()) {
+            int target = find(e, E.outro);
+            if (target >= 0 && target != e && !ents[target].destroyed) {
+                LOGI("world: outro %s -> %s", E.name.c_str(), E.outro.c_str());
+                call(target, "Activate()");
+                if (levelDone) return;
+            } else LOGI("world: outro missing %s -> %s", E.name.c_str(), E.outro.c_str());
+        }
         levelDone = true; levelNext = E.next;
         LOGI("world: конец уровня (%s), дальше '%s'", E.name.c_str(), E.next.c_str());
     }
@@ -247,6 +287,7 @@ void World::setActive(int e, bool on) {
             E.ctrlIds.clear();
             for (auto& c : E.ctrl) { int id = find(e, c); if (id >= 0) E.ctrlIds.push_back(id); }
             E.t = 0; E.dir = 1; E.goal = -1;
+            if (E.startEvents && !E.T.empty()) fire(e, "OnPathStarted");
         } else E.t = -1;
     } else if (E.kind == Ent::Blocker) {
         if (lvl) lvl->col.enableBox(E.box, on);
@@ -550,6 +591,14 @@ void World::update(float dt, float* pl, const float* eye, const float* fwd) {
 }
 
 void World::start() {
+    size_t actions = 0, paths = 0, scripts = 0, exits = 0;
+    for (const auto& E : ents) {
+        for (const auto& ev : E.ev) actions += ev.second.size();
+        if (E.script) ++scripts;
+        if (E.kind == Ent::Animpath && E.startEvents && E.ev.count("OnPathStarted")) ++paths;
+        if (E.extra == "level_completed") ++exits;
+    }
+    LOGI("scripts: actions=%zu ScriptActivate=%zu OnPathStarted=%zu exits=%zu trace=%d", actions, scripts, paths, exits, (int)traceScripts());
     for (size_t i = 0; i < ents.size(); i++)
         if (ents[i].kind == Ent::Spawn && ents[i].active && !ents[i].destroyed) { ents[i].active = false; setActive((int)i, true); }
     auto r = byName.equal_range("level");
@@ -618,6 +667,7 @@ void World::goTo(int e, float v) {
     float cur = E.t >= 0 ? E.t : E.prog;
     E.t = cur; E.goal = tg; E.dir = tg >= cur ? 1.f : -1.f;   // уже на месте — завершится на следующем шаге
     E.active = true;
+    if (E.startEvents && tg != cur) fire(e, "OnPathStarted");
 }
 
 void World::liftSnd(int L, const char* path, bool on) {

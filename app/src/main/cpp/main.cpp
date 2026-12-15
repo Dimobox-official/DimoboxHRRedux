@@ -190,6 +190,14 @@ struct App {
     bool uiViewValid = false;
     float renderScale = 0.7f;            // доля разрешения для 3D (Настройка -> Графика)
     bool fboFail = false;
+    GLuint depthProg[2]={}, depthVao=0, depthTex=0, depthOut=0, depthFbo=0;
+    bool depthFxReady=false, depthFxBlocked=false;
+    void releaseDepthTargets() {
+        if (depthFbo) glDeleteFramebuffers(1,&depthFbo);
+        if (depthTex) glDeleteTextures(1,&depthTex);
+        if (depthOut) glDeleteTextures(1,&depthOut);
+        depthFbo=depthTex=depthOut=0; depthFxReady=false;
+    }
     int cbShift = 0;          // Cardboard: сдвиг картинок глаз к носу (точки), из postEnd — для касаний в меню
     bool cardboard = false;   // Cardboard: картинка на две половины экрана (глаза раздвинуты), голова — гироскоп; L3+R3 вкл/выкл
     float vibCd = 0;
@@ -225,6 +233,7 @@ struct App {
     float padSx = 0, padSy = 0, padRep = 0; int padDir = 0;
     std::chrono::steady_clock::time_point last;
     float fpsT = 0; int fpsN = 0;
+    float scaleClock = 0, scaleLimit = 0; int scaleFrames = 0, scaleTarget = 0;
 };
 
 static float btnSize(App& a) { return a.H * 0.13f; }
@@ -692,6 +701,15 @@ struct PropLoader {
         LOGI("aigoal %s (%s, %zu b): %s", g.c_str(), p->second.c_str(), d.size(), all.c_str());
         return r;
     }
+    // У составных объектов (tk_big_gate_01) Mesh = "" отключает модель
+    // родителя. Отсутствие поля, напротив, означает наследование.
+    static SqVal meshField(const SqVal& source) {
+        const SqVal value = source.get("Mesh");
+        return value.isTable() ? value.get("Mesh") : value;
+    }
+    static bool editorMesh(const std::string& path) {
+        return lower(path).rfind("data/items/editor/", 0) == 0;
+    }
     const Tpl& tpl(const std::string& name, int depth) {
         std::string k = lower(name);
         auto it = cache.find(k);
@@ -704,8 +722,8 @@ struct PropLoader {
         scanRefs(text);
         SqVal r = a.S.runData(text, p->second);
         t.root = r;
-        t.mesh = r.get("Mesh").str();
-        if (t.mesh.empty()) t.mesh = r.get("Mesh").get("Mesh").str();   // Mesh = { Mesh = ..., Skeleton = ... }
+        const SqVal declaredMesh = meshField(r);
+        t.mesh = declaredMesh.str();
         t.objs = r.get("Objects");
         t.chain = k;
         SqVal st = r.get("AddStats");
@@ -737,7 +755,7 @@ struct PropLoader {
         if (!ext.empty() && lower(ext) != k) {
             const Tpl& base = tpl(ext, depth + 1);
             Tpl& me = cache[k];
-            if (me.mesh.empty()) me.mesh = base.mesh;
+            if (!declaredMesh.valid()) me.mesh = base.mesh;
             me.chain = k + "|" + base.chain;
             if (me.hp < 0) me.hp = base.hp;
             if (me.ep1 < 0) me.ep1 = base.ep1;
@@ -871,6 +889,7 @@ struct PropLoader {
         }
         if (has("animpath")) {
             E.kind = Ent::Animpath;
+            E.startEvents = F(e, ext0, "EnablePathStartEvents").boolean(false);
             float dur = F(e, ext0, "Duration").num(1);
             bool useT = F(e, ext0, "UseVertsT").boolean(false);
             E.usePos = F(e, ext0, "UseAnimpathPosition").boolean(true);
@@ -952,6 +971,7 @@ struct PropLoader {
         } else if (has("script_level_completed") || has("script_end_game")) {   // конец уровня: NextLevel
             E.extra = "level_completed";
             E.next = has("script_end_game") ? "_quit" : F(e, ext0, "NextLevel").str();
+            E.outro = lower(F(e, ext0, "OutroObject").str());
             E.active = false;
             LOGI("level end: %s -> '%s'", E.name.c_str(), E.next.c_str());
         } else if (("|" + chain0 + "|").find("|lift|") != std::string::npos) {   // лифт: логика lift.nut — в World (liftCmd)
@@ -1053,11 +1073,9 @@ struct PropLoader {
             spawns.push_back(si);
         }
         const std::string ext = ext0;
-        const SqVal localMesh = e.get("Mesh");
-        std::string mesh = localMesh.str();
-        if (localMesh.isTable()) mesh = localMesh.get("Mesh").str();
-        mesh = lower(mesh);
-        if (!ext.empty() && mesh.empty() && tpl(ext, 0).pickable) {
+        const SqVal localMesh = meshField(e);
+        std::string mesh = lower(localMesh.str());
+        if (!ext.empty() && !localMesh.valid() && tpl(ext, 0).pickable) {
             PickupInfo pi;
             pi.ent = self;
             if (pickup(ext, world, false, pi)) { pickups.push_back(pi); placed++; } else failed++;
@@ -1108,10 +1126,10 @@ struct PropLoader {
                 flaresN++;
             }
         }
-        if (!ext.empty() && mesh.empty()) {   // физический предмет: бочки, ящики, баллоны
+        if (!ext.empty() && !localMesh.valid()) {   // физический предмет: бочки, ящики, баллоны
             const Tpl& t = tpl(ext, 0);
             bool junk = t.chain.find("junk") != std::string::npos, expl = t.chain.find("explodable") != std::string::npos;
-            if ((junk || expl) && !t.physic.empty() && t.meshPhysic != 0 && !t.mesh.empty()) {
+            if ((junk || expl) && !t.physic.empty() && t.meshPhysic != 0 && !t.mesh.empty() && !editorMesh(t.mesh)) {
                 PhysInfo pi; memcpy(pi.m, world, 64);
                 pi.inst = a.level->addPropInstance(a.A, t.mesh, world, false);
                 // закреплён: ховеры, ворота, всё прикреплённое к другому объекту (мотор ворот, камеры, лампы на стенах)
@@ -1137,10 +1155,19 @@ struct PropLoader {
                 }
             }
         }
-        if (!ext.empty()) { const Tpl& t = tpl(ext, 0); if (mesh.empty()) mesh = t.mesh; }
+        if (!ext.empty() && !localMesh.valid()) mesh = tpl(ext, 0).mesh;
         // заглушки редактора (Placeable по умолчанию — data/items/editor/empty_mesh, Model — editor_def_flag, сферы ламп
         // editor/light/omni|spot): в игре оригинала не видны и не сталкиваются, у нас были белыми объектами и невидимыми стенами
-        if (!mesh.empty() && lower(mesh).rfind("data/items/editor", 0) == 0) { editorMeshes[lower(mesh)]++; W.ents[self].wantMesh = true; mesh.clear(); }
+        if (!mesh.empty() && editorMesh(mesh)) {
+            // Служебный маркер Placeable не требует игровой модели. Сохраняем
+            // отдельный след для аудита, не подменяем его коллайдером.
+            editorMeshes[lower(mesh)]++;
+#ifdef HR_PC
+            if (getenv("HR_AUDIT")) LOGI("audit: editor marker #%d %s (%s) %s", self,
+                W.ents[self].name.c_str(), ext.c_str(), mesh.c_str());
+#endif
+            mesh.clear();
+        }
         if (!mesh.empty() && a.A.resolveMesh(mesh).empty()) {   // скинированная модель без статической: рендер персонажей
             SqVal mt = ext.empty() ? e.get("Mesh") : F(e, ext, "Mesh");
             if (mt.isTable() && !mt.get("Skeleton").str().empty()) {
@@ -1280,12 +1307,17 @@ static std::thread gLoadTh; static std::atomic<bool> gLoadDone{false};
 static void loadJoin() { if (gLoadTh.joinable()) gLoadTh.join(); }
 // загрузка уровня по этапам (по одному за кадр): между ними кадр ролика интро обновляется — картинка не замирает под звуком
 // 0 — геометрия, 1 — объекты из шаблонов, 2 — сборка уровня и мира, 3 — игра (враги, физика, музыка), старт героя
+#ifdef HR_PC
+#include "scene_audit.inc"
+#endif
 static bool startLevelStep(App& a, int& stage, int& sub) {
     if (stage == 0) {
         stage = 1; sub = 0;
         loadJoin();
         if (a.level) a.level->destroy();
         a.level.reset(new Level());
+        a.level->texUpscale = a.menu.flags.texUpscale;
+        a.level->aniso = a.menu.flags.aniso;
         if (a.levels.empty()) return true;
         const std::string& p = a.levels[a.levelIdx % a.levels.size()];
         size_t lb = p.find("data/levels/");
@@ -1333,6 +1365,9 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
         a.game.attachWorld(&a.world, a.level.get());
         a.world.start();
     }
+#ifdef HR_PC
+    if (!getenv("HR_NO_SCENE_LOG")) exportSceneAudit(a, p);
+#endif
     if (getenv("HR_AUDIT")) {   // аудит: кнопки «в воздухе» (рядом нет геометрии) и объекты без модели
         Collision& C = a.level->col;
         int nb = 0, nf = 0, nm = 0;
@@ -1341,6 +1376,7 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
             if (E.wantMesh && !E.mesh && E.kind != Ent::Phys && E.inst < 0) { nm++; LOGI("audit: нет модели %s (%s) у %.1f %.1f %.1f", E.name.c_str(), E.ext.c_str(), E.m[12], E.m[13], E.m[14]); }
             if (E.kind != Ent::Button) continue;
             nb++;
+            const bool wasEnabled = C.auditGroupOn(E.inst);
             if (E.inst >= 0) C.setGroupOn(E.inst, false);
             float o[3] = {E.m[12], E.m[13], E.m[14]}, best = 1e9f;
             float dirs[12][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
@@ -1349,7 +1385,10 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
                 for (int j = 0; j < 3; j++) { dirs[6 + k*2][j] = E.m[k*4+j] / l; dirs[7 + k*2][j] = -E.m[k*4+j] / l; }
             }
             for (auto& d : dirs) { float t; if (C.raycast(o, d, 3.f, t)) best = std::min(best, t); }
-            if (E.inst >= 0) C.setGroupOn(E.inst, true);
+            float ground=0, normal=0;
+            if (best>.8f && C.groundBelow(o[0],o[1],o[2]+.05f,o[2]-.05f,ground,normal))
+                best = fabsf(ground-o[2]);
+            if (E.inst >= 0) C.setGroupOn(E.inst, wasEnabled);
             const Ent* P = E.parent >= 0 ? &a.world.ents[E.parent] : nullptr;
             bool floating = best > 0.8f;
             if (floating) nf++;
@@ -1483,6 +1522,7 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
     return true;
 }
 
+#include "device_profile.inc"
 static std::string levelDirName(const std::string& p);
 static void beginLoad(App& a, bool intro);
 #ifdef HR_PC
@@ -1534,7 +1574,7 @@ static bool initGL(App& a) {
         for (auto& l : a.levels) LOGI("level: %s", l.c_str());
     }
     if (!a.scriptsOk) a.scriptsOk = a.S.init();
-    if (!a.mixerOk) a.mixerOk = a.mixer.start();
+    if (!a.mixerOk && !getenv("HR_SMOKE")) a.mixerOk = a.mixer.start();
     if (a.archivesOk && !a.gameOk) a.gameOk = a.game.init(a.A, a.mixerOk ? &a.mixer : nullptr, a.scriptsOk ? &a.S : nullptr);
     if (a.archivesOk && !a.hud.ok()) a.hud.init(a.A);
     if (a.archivesOk && a.hud.ok()) a.hud.loadXray(a.A, a.menu.flags.lang);
@@ -1544,6 +1584,7 @@ static bool initGL(App& a) {
         if (a.app->activity->internalDataPath) a.menu.cfgPath = std::string(a.app->activity->internalDataPath) + "/menu.cfg";
     }
     if (a.archivesOk && !a.menuOk) a.menuOk = a.menu.init(a.A, a.mixerOk ? &a.mixer : nullptr, &a.hud, a.levels);
+    detectDeviceProfile(a);
     if (a.menuOk && !a.world.storyCall) a.world.storyCall = [&a](const Ent& E) {
         if (E.storyText.empty() && E.storyTitle.empty() && E.storyDesc.empty() && E.storyVoice.empty()) return;
         App::StoryLine line{E.storyText, E.storyTitle, E.storyDesc, E.storyPortrait, E.storyVoice};
@@ -1612,6 +1653,10 @@ static void termGL(App& a) {
     a.mixer.stopAll();
     if (a.menuOk) { a.menu.destroy(); a.menu.~Menu(); new (&a.menu) Menu(); a.menuOk = false; }
     if (a.fbo) { glDeleteFramebuffers(1, &a.fbo); glDeleteRenderbuffers(2, a.fbRb); a.fbo = 0; a.fbW = a.fbH = 0; }
+    a.releaseDepthTargets();
+    for (GLuint& p:a.depthProg) { if (p) glDeleteProgram(p); p=0; }
+    if (a.depthVao) glDeleteVertexArrays(1,&a.depthVao);
+    a.depthVao=0; a.depthFxBlocked=false;
     if (a.fbTex) glDeleteTextures(1, &a.fbTex);
     for (int i = 0; i < 2; i++) { if (a.blTex[i]) glDeleteTextures(1, &a.blTex[i]); if (a.blFbo[i]) glDeleteFramebuffers(1, &a.blFbo[i]); a.blTex[i] = a.blFbo[i] = 0; }
     for (GLuint& p : a.blProg) { if (p) glDeleteProgram(p); p = 0; }
@@ -1984,10 +2029,13 @@ static void toggleNoclip(App& a) {
 }
 
 // буфер кадра 3D-сцены (масштаб разрешения, свечение, цветокоррекция зоны); false — не вышло
+#include "depth_fx.inc"
 static bool postBegin(App& a, float scale) {
         int fw = std::max(16, (int)(a.W * scale)), fh = std::max(16, (int)(a.H * scale));
-        if (!a.fbo || fw != a.fbW || fh != a.fbH) {
+        const bool depthFx=wantDepthFx(a);
+        if (!a.fbo || fw != a.fbW || fh != a.fbH || depthFx!=a.depthFxReady) {
             if (a.fbo) { glDeleteFramebuffers(1, &a.fbo); glDeleteRenderbuffers(2, a.fbRb); }
+            a.releaseDepthTargets();
             glGenFramebuffers(1, &a.fbo); glGenRenderbuffers(2, a.fbRb);
             if (a.fbTex) glDeleteTextures(1, &a.fbTex);
             glGenTextures(1, &a.fbTex); glBindTexture(GL_TEXTURE_2D, a.fbTex);
@@ -2006,10 +2054,17 @@ static bool postBegin(App& a, float scale) {
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.blTex[i], 0);
             }
             glBindRenderbuffer(GL_RENDERBUFFER, a.fbRb[0]); glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 4, 4);
-            glBindRenderbuffer(GL_RENDERBUFFER, a.fbRb[1]); glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, fw, fh);
             glBindFramebuffer(GL_FRAMEBUFFER, a.fbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.fbTex, 0);
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, a.fbRb[1]);
+            if (depthFx) {
+                a.depthFxReady=initDepthFx(a,fw,fh);
+                if (!a.depthFxReady) { a.releaseDepthTargets(); a.depthFxBlocked=true; }
+                LOGI("depth fx: %s, ao %.2f ssr %.2f",a.depthFxReady?"half resolution":"disabled",a.menu.flags.ao,a.menu.flags.ssr);
+            }
+            if (!a.depthFxReady) {
+                glBindRenderbuffer(GL_RENDERBUFFER, a.fbRb[1]); glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, fw, fh);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, a.fbRb[1]);
+            }
             if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { LOGI("fbo incomplete"); a.renderScale = 1.f; a.fboFail = true; }
             a.fbW = fw; a.fbH = fh;
             LOGI("render target %dx%d (%.2f)", fw, fh, a.renderScale);
@@ -2039,18 +2094,87 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
             // виньетка, шум, насыщенность к ImgSaturationColor
             const char* FC = "#version 300 es\nprecision highp float; in vec2 vUV; uniform sampler2D uT; uniform sampler2D uB; uniform float uK;"
                 " uniform vec3 uTint; uniform vec4 uImg; uniform vec3 uSatC; uniform vec4 uVig; uniform float uTime; uniform vec4 uLens; out vec4 o;"
+                R"(
+                uniform vec4 uStyle; // sharpen, exposure, saturation, lens drops
+                uniform vec3 uFinish; // FXAA, contrast delta, additional vignette
+                float lumaFx(vec3 c) { return dot(c,vec3(.299,.587,.114)); }
+                vec3 fxaaEdge(vec2 uv,vec2 px,vec3 center,inout float sharp) {
+                    // Gradient from the diagonal taps. Skip flat areas before the longer search.
+                    vec2 diag=vec2(px.x,-px.y);
+                    float nw=lumaFx(textureLod(uT,uv-diag,0.0).rgb);
+                    float ne=lumaFx(textureLod(uT,uv+px,0.0).rgb);
+                    float sw=lumaFx(textureLod(uT,uv-px,0.0).rgb);
+                    float se=lumaFx(textureLod(uT,uv+diag,0.0).rgb);
+                    float y=lumaFx(center);
+                    float lo=min(y,min(min(nw,ne),min(sw,se)));
+                    float hi=max(y,max(max(nw,ne),max(sw,se)));
+                    float threshold=max(.03125,hi*.125);
+                    if (hi-lo<=threshold) return center;
+                    vec2 tangent=vec2(sw+se-nw-ne,ne+se-nw-sw);
+                    float bias=max((nw+ne+sw+se)*.03125,.0078125);
+                    vec2 span=clamp(tangent/(min(abs(tangent.x),abs(tangent.y))+bias),-6.0,6.0)*px;
+                    vec3 inner=.5*(textureLod(uT,uv-span/6.0,0.0).rgb+textureLod(uT,uv+span/6.0,0.0).rgb);
+                    vec3 wide=.5*inner+.25*(textureLod(uT,uv-span*.5,0.0).rgb+textureLod(uT,uv+span*.5,0.0).rgb);
+                    float yw=lumaFx(wide);
+                    vec3 resolved=(yw<lo || yw>hi) ? inner : wide;
+                    float blend=.88*smoothstep(threshold,2.0*threshold,hi-lo);
+                    sharp*=1.0-.65*blend;
+                    return mix(center,resolved,blend);
+                }
+                vec3 bead(vec2 pos, float rate, float seed) {
+                    vec2 cell = floor(pos);
+                    float h = fract(sin(dot(cell, vec2(23.7,87.3))+seed)*2398.41);
+                    float t = fract(uTime * rate + h*17.0);
+                    vec2 q = fract(pos)-vec2(.26+.48*h,.74-.45*t*t*t);
+                    q.y *= .85-.28*t;
+                    float r = .065+.08*fract(h*37.0);
+                    float k = 1.0-smoothstep(r*.68,r,length(q));
+                    k *= smoothstep(.0,.13,t)*(1.0-smoothstep(.72,1.0,t))*step(h,uStyle.w);
+                    return vec3(q*k, k*smoothstep(.56,.91,dot(q/r,vec2(-.65,.76))));
+                }
+                )"
                 // uLens (Cardboard): k1, k2, ширина/высота глаза, 1 — вкл. Бочка навстречу подушке линзы: край по вертикали остаётся краем
                 "void main(){ vec2 uv = vUV;"
                 " if (uLens.w > 0.5) { vec2 q = (vUV - 0.5) * 2.0; q.x *= uLens.z; float r2 = dot(q, q);"
                 "  q *= (1.0 + uLens.x * r2 + uLens.y * r2 * r2) / (1.0 + uLens.x + uLens.y); q.x /= uLens.z; uv = q * 0.5 + 0.5;"
                 "  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { o = vec4(0.0, 0.0, 0.0, 1.0); return; } }"
-                " vec3 c = max(texture(uT, uv).rgb, 0.0); vec3 g = texture(uB, uv).rgb * uTint * uK;"
+                R"(
+                vec2 px = 1.0 / vec2(textureSize(uT,0));
+                vec3 rain = vec3(0);
+                if (uStyle.w>0.0) {
+                    vec2 p = uv * vec2(px.y/px.x, 1.0);
+                    rain = bead(p*10.0, .20, 1.0) + .45*bead(p*22.0,.13,7.0);
+                    uv -= rain.xy * vec2(px.x/px.y,1.0) * .072;
+                }
+                vec3 c = max(texture(uT, uv).rgb, 0.0);
+                float sharp=uStyle.x;
+                if (uFinish.x>.5) c=fxaaEdge(uv,px,c,sharp);
+                if (sharp>0.0) {
+                    vec3 blur = (texture(uT,uv+vec2(px.x,0)).rgb + texture(uT,uv-vec2(px.x,0)).rgb
+                        + texture(uT,uv+vec2(0,px.y)).rgb + texture(uT,uv-vec2(0,px.y)).rgb)*.25;
+                    c = max(c+clamp(c-blur,-.085,.085)*sharp,0.0);
+                }
+                vec3 g = uK > 0.0 ? texture(uB, uv).rgb * uTint * uK : vec3(0.0);
+                )"
                 " c = max(c, 1.0 - (1.0 - c) * (1.0 - g));"
                 " if (uImg.w > 0.5) { c = clamp(pow(c * 2.0, vec3(uImg.x)) * pow(0.5, uImg.y), 0.0, 1.0);"
                 "  if (uVig.x > 0.0) { vec2 d = vUV - 0.5; float v = clamp(dot(d, d) * uVig.x + uVig.y, 0.0, 1.0); c *= v * v; }"
                 "  if (uVig.z > 0.0) { float n = fract(sin(dot(vUV, vec2(12.9898, 78.233)) * 7.0 + fract(uTime * 3.7) * 6.2832) * 43758.5453) - 0.5;"
                 "   c = max(c + n * uVig.z * (1.0 - dot(c, vec3(0.299, 0.587, 0.114)) * uVig.w), 0.0); }"
                 "  c = mix(uSatC * dot(c, vec3(0.299, 0.587, 0.114)), c, uImg.z); }"
+                " c = mix(vec3(dot(c,vec3(.2126,.7152,.0722))),c,uStyle.z)*uStyle.y + rain.z*.18;"
+                R"(
+                if (uFinish.y!=0.0) {
+                    // S-curve around 50% luminance, with unit slope at black and white.
+                    float y=clamp(dot(c,vec3(.2126,.7152,.0722)),0.0,1.0);
+                    float h=1.0-y;
+                    c*=1.0+uFinish.y*16.0*(y-.5)*y*h*h;
+                }
+                if (uFinish.z>0.0) {
+                    vec2 q=vUV-.5;
+                    c*=1.0-uFinish.z*smoothstep(.055,.54,dot(q,q));
+                }
+                )"
                 " o = vec4(c, 1.0); }";
             a.blProg[0] = compileProgram(VS, FB); a.blProg[1] = compileProgram(VS, FL); a.blProg[2] = compileProgram(VS, FC);
             glGenVertexArrays(1, &a.blVao);
@@ -2058,7 +2182,8 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
         glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE);
         glBindVertexArray(a.blVao);
         glActiveTexture(GL_TEXTURE0);
-        bool bloom = a.menu.flags.bloom;
+        const auto& fx = a.menu.flags;
+        bool bloom = fx.bloom && fx.glow > 0;
         // 1) яркое в 1/4
         if (bloom) {
         glBindFramebuffer(GL_FRAMEBUFFER, a.blFbo[0]); glViewport(0, 0, a.blW, a.blH);
@@ -2079,18 +2204,25 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
         {
             bool ar = zone != nullptr;
             AreaLight dflt; const AreaLight& Z = ar ? *zone : dflt;
-            glUniform1f(glGetUniformLocation(a.blProg[2], "uK"), bloom ? Z.glowStr * 1.6f : 0.f);   // сцена у нас LDR: яркое срезано на 1, свечение сильнее
+            glUniform1f(glGetUniformLocation(a.blProg[2], "uK"), bloom ? Z.glowStr * 1.6f * fx.glow : 0.f);
+            glUniform4f(glGetUniformLocation(a.blProg[2],"uStyle"),fx.sharpness,fx.exposure,fx.saturation,(stereo || a.inMenu) ? 0.f : fx.drops);
+            const bool finish=!stereo && !a.inMenu;
+            const GLint finishLoc=glGetUniformLocation(a.blProg[2],"uFinish");
+            glUniform3f(finishLoc,finish && fx.fxaa ? 1.f:0.f,finish ? fx.contrast-1.f:0.f,finish ? fx.vignetteAmount:0.f);
             glUniform3fv(glGetUniformLocation(a.blProg[2], "uTint"), 1, Z.glowTint);
             glUniform4f(glGetUniformLocation(a.blProg[2], "uImg"), Z.contrast, Z.gamma, Z.saturation, ar ? 1.f : 0.f);
             glUniform3fv(glGetUniformLocation(a.blProg[2], "uSatC"), 1, Z.satColor);
             float vs = Z.vigStart, ve = Z.vigEnd, vk = fabsf(vs - ve) > 1e-3f ? 1.f / (ve - vs) : 0.f;
-            glUniform4f(glGetUniformLocation(a.blProg[2], "uVig"), Z.vignette ? vk * 2.f : 0.f, Z.vignette ? -vs * vk : 0.f, Z.noise ? Z.noiseStr : 0.f, Z.noiseLum);
+            glUniform4f(glGetUniformLocation(a.blProg[2], "uVig"), Z.vignette && fx.vignette ? vk * 2.f : 0.f, Z.vignette ? -vs * vk : 0.f, Z.noise && fx.grain ? Z.noiseStr : 0.f, Z.noiseLum);
             glUniform1f(glGetUniformLocation(a.blProg[2], "uTime"), fmodf(a.time, 100.f));
 #ifdef HR_PC
             if (const char* pp = getenv("HR_PP")) {   // отладка постобработки: 1 — без цветокоррекции, 2 — без виньетки/шума, 3 — без свечения
                 int m = atoi(pp);
                 if (m == 1) glUniform4f(glGetUniformLocation(a.blProg[2], "uImg"), 1, 1, 1, 0);
-                if (m == 2) glUniform4f(glGetUniformLocation(a.blProg[2], "uVig"), 0, 0, 0, 0);
+                if (m == 2) {
+                    glUniform4f(glGetUniformLocation(a.blProg[2], "uVig"), 0, 0, 0, 0);
+                    glUniform3f(finishLoc,finish && fx.fxaa ? 1.f:0.f,finish ? fx.contrast-1.f:0.f,0.f);
+                }
                 if (m == 3) glUniform1f(glGetUniformLocation(a.blProg[2], "uK"), 0.f);
                 static int once = 0; if (!once++) LOGI("pp: area %d thr %.2f str %.2f tint %.2f %.2f %.2f img %.2f %.2f %.2f vig %d %.2f %.2f", ar, Z.glowThr, Z.glowStr, Z.glowTint[0], Z.glowTint[1], Z.glowTint[2], Z.contrast, Z.gamma, Z.saturation, Z.vignette, Z.vigStart, Z.vigEnd);
             }
@@ -2120,8 +2252,23 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
 
 static void frame(App& a) {
 #ifdef HR_PC
+    // Let OpenXR handle its own frame pacing. Apply menu changes once per transition.
+    static int lastSync = -1;
+    static EGLContext lastContext = EGL_NO_CONTEXT;
+    if (!vrActive()) {
+        int sync = a.menu.flags.vsync && !getenv("HR_NOVSYNC");
+        if (sync != lastSync || lastContext != a.ctx) {
+            extern void pcSetVsync(int);
+            pcSetVsync(sync); lastSync = sync; lastContext = a.ctx;
+        }
+    } else lastSync = -1;
     eglQuerySurface(a.dpy, a.surf, EGL_WIDTH, &a.W); eglQuerySurface(a.dpy, a.surf, EGL_HEIGHT, &a.H);   // окно меняет размер
 #endif
+    int limit = vrActive() ? 0 : a.menu.flags.fpsLimit;
+    static int lastLimit = -1;
+    if (limit != lastLimit) { LOGI("fps limit: %d",limit); lastLimit = limit; }
+    if (limit > 0 && !a.loadPending)
+        std::this_thread::sleep_until(a.last + std::chrono::microseconds(1000000 / limit));
     auto now = std::chrono::steady_clock::now();
     float rawDt = std::chrono::duration<float>(now - a.last).count();
 
@@ -2244,6 +2391,7 @@ static void frame(App& a) {
         else { progress = 1.f; loaded = true; }
         if (!a.loadPending && !a.level) { progress = 1.f; loaded = true; }
         if (vrOn) { vrReadHands(dt); if (vrAnyPress()) a.load.tap(); }
+        if (loaded && getenv("HR_SMOKE")) a.load.tap();
         bool go = a.load.update(dt, loaded);
         if (vrOn) vrScreenTarget();
         if (a.menuOk) a.load.disc = a.menu.flags.lang ? "Unofficial fan project, not affiliated with Flying Wild Hog. Requires a purchased copy of Hard Reset Redux" : ("Неофициальный фан-проект, не связан с Flying Wild Hog. Нужна купленная копия Hard Reset Redux");
@@ -2386,9 +2534,9 @@ static void frame(App& a) {
         a.cam[0] = a.player.pos[0]; a.cam[1] = a.player.pos[1]; a.cam[2] = a.player.pos[2] + Player::eye;
         {
             // Плавное покачивание по шагам ближе к короткому циклу оригинальной камеры.
-            float bz = fabsf(sinf(a.bobT)) * 0.028f * a.bobAmp, bx = cosf(a.bobT) * 0.012f * a.bobAmp;
+            float bz = fabsf(sinf(a.bobT)) * 0.028f * a.bobAmp, bx = cosf(a.bobT) * 0.012f * a.bobAmp * a.menu.flags.cameraBob;
             a.cam[0] += right[0] * bx; a.cam[1] += right[1] * bx;
-            a.cam[2] += bz - 0.02f * a.bobAmp + a.landOff;
+            a.cam[2] += (bz - 0.02f * a.bobAmp + a.landOff) * a.menu.flags.cameraBob;
             if (a.gameOk) {
                 const float swing = sinf(a.bobT);
                 a.game.bob[0] = swing * 0.022f * a.bobAmp;
@@ -2434,8 +2582,25 @@ static void frame(App& a) {
     // 3D-сцена рисуется в буфер пониже разрешения (свет считается на каждый пиксель), затем растягивается на экран;
     // кнопки и надписи — в полном разрешении
     bool scaled = false;
-    a.renderScale = a.fboFail ? 1.f : a.menu.flags.rscale;
-    bool wantFbo = !a.fboFail && (a.renderScale < 0.99f || a.menu.flags.bloom || a.cardboard);
+    const auto& quality = a.menu.flags;
+    if (a.fboFail || !quality.targetFps || a.cardboard || a.scaleLimit != quality.rscale || a.scaleTarget != quality.targetFps) {
+        a.renderScale = a.fboFail ? 1.f : quality.rscale;
+        a.scaleLimit = quality.rscale; a.scaleTarget = quality.targetFps;
+        a.scaleFrames = 0; a.scaleClock = 0;
+    } else if (rawDt > 0 && rawDt < .35f && a.gameOk) {
+        a.scaleClock += rawDt; a.scaleFrames++;
+        if (a.scaleClock >= 1.5f) {
+            int aim = quality.targetFps;
+            if (quality.fpsLimit>0) aim=std::min(aim,quality.fpsLimit);
+            float ratio = a.scaleFrames / (a.scaleClock * aim);
+            if (ratio < .89f) a.renderScale = std::max(.45f,a.renderScale-.10f);
+            if (ratio > .98f) a.renderScale = std::min(quality.rscale,a.renderScale+.05f);
+            a.scaleClock = 0; a.scaleFrames = 0;
+        }
+    }
+    bool wantFbo = !a.fboFail && (a.renderScale < 0.99f || quality.bloom || a.cardboard || wantDepthFx(a) ||
+        quality.fxaa || quality.contrast!=1.f || quality.vignetteAmount>0.f ||
+        quality.sharpness>0 || quality.drops>0 || quality.exposure!=1 || quality.saturation!=1);
     if (a.level) a.level->postGrade = wantFbo && a.menu.flags.bloom;
     if (a.level && a.level->vertCount && wantFbo) scaled = postBegin(a, a.renderScale);
     float camBase[3]; memcpy(camBase, a.cam, 12);
@@ -2445,16 +2610,16 @@ static void frame(App& a) {
     if (landView) for (int k = 0; k < 3; k++) a.cam[k] += lOff[k];
     if (a.level && a.level->vertCount) {
         float P[16], V[16], VP[16], pl[6][4];
-        perspective((a.cardboard ? a.menu.flags.cbFov : a.menu.flags.fov + a.fovKick * 7.f) * 3.14159f / 180.f, a.cardboard ? a.W * 0.5f / a.H : (float)a.W / a.H, 0.1f, 1500.f, P);
+        perspective((a.cardboard ? a.menu.flags.cbFov : a.menu.flags.fov + a.fovKick * 7.f * quality.cameraSpeedFov) * 3.14159f / 180.f, a.cardboard ? a.W * 0.5f / a.H : (float)a.W / a.H, 0.1f, 1500.f, P);
         {
-            float sh = a.gameOk && !a.fly ? a.game.shake : 0.f;
+            float sh = a.gameOk && !a.fly ? a.game.shake * quality.cameraShake : 0.f;
             float rk = a.gameOk && !a.fly ? a.game.recoil * a.game.recoil * 0.02f : 0.f;   // отдача подбрасывает взгляд
             float kY = a.gameOk && !a.fly ? a.game.kickY : 0.f, kP = a.gameOk && !a.fly ? a.game.kickP : 0.f;
             float sy = a.yaw + lYaw + kY + (frandM() - 0.5f) * sh * 0.03f, sp = std::max(-1.55f, std::min(1.55f, a.pitch + lPitch + rk + kP + (frandM() - 0.5f) * sh * 0.03f));
             float vf[3] = {cosf(sp) * cosf(sy), cosf(sp) * sinf(sy), sinf(sp)};
             if (landView) { float p2 = std::max(-1.55f, std::min(1.55f, a.pitch + lPitch)), y2 = a.yaw + lYaw; viewF[0] = cosf(p2) * cosf(y2); viewF[1] = cosf(p2) * sinf(y2); viewF[2] = sinf(p2); }
             lookDir(a.cam, vf, V);
-            float rl = a.fly ? 0.f : a.roll + lRoll + (a.gameOk ? a.game.kickR : 0.f) + (frandM() - 0.5f) * sh * 0.01f;
+            float rl = a.fly ? 0.f : (a.roll + lRoll) * quality.cameraRoll + (a.gameOk ? a.game.kickR : 0.f) + (frandM() - 0.5f) * sh * 0.01f;
             if (fabsf(rl) > 1e-5f) {   // крен: поворот вида вокруг оси взгляда
                 float c = cosf(rl), sn = sinf(rl), Rz[16] = {c, sn, 0, 0, -sn, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, T[16];
                 mul(Rz, V, T); memcpy(V, T, 64);
@@ -2484,13 +2649,18 @@ static void frame(App& a) {
         }
         a.level->normalMaps = a.menu.flags.nmaps;
         { static int ne = -1; if (ne < 0) { const char* v = getenv("HR_NOENV"); ne = v ? atoi(v) : 0; } a.level->envMaps = ne != 1; a.level->envDbg = ne == 2; }
-        a.level->details = !(getenv("HR_NODET") && *getenv("HR_NODET") == '1');
+        a.level->envMaps &= quality.reflection;
+        a.level->details = quality.detail && !(getenv("HR_NODET") && *getenv("HR_NODET") == '1');
+        a.level->wetness = quality.wetness; a.level->ripple = quality.ripple; a.level->reflectGain = quality.reflectGain;
+        a.level->lowCostWet = quality.lowCostWet;
         { static const float DD[3] = {0.65f, 1.f, 1.5f}; a.level->drawDist = DD[a.menu.flags.dist]; }
         a.game.fxHigh = a.menu.flags.fx != 0;
         a.game.setNormalMaps(a.menu.flags.nmaps);
-        a.level->sunShadows = !(getenv("HR_NOSHADOW") && *getenv("HR_NOSHADOW") == '1');
+        a.level->sunShadows = quality.shadowMode != 0 && !(getenv("HR_NOSHADOW") && *getenv("HR_NOSHADOW") == '1');
+        a.level->shadowMode = quality.shadowMode;
+        a.level->matTime = fmodf(a.time, 600.f);
         a.level->updateSunShadow(a.cam);
-        a.level->matTime = fmodf(a.time, 600.f); a.level->draw(VP, a.cam, pl, drawn, tris);
+        a.level->draw(VP, a.cam, pl, drawn, tris);
         {   // ореолы ламп: оси камеры из строк матрицы вида
             float R[3] = {V[0], V[4], V[8]}, U[3] = {V[1], V[5], V[9]};
             if (a.menu.flags.flares && !getenv("HR_NOFLARE")) a.level->drawFlares(VP, a.cam, R, U);
@@ -2522,6 +2692,7 @@ static void frame(App& a) {
         }
         if (a.gameOk) {
             a.game.draw(a.A, VP, a.cam, a.level->fogColor, a.level->fogD(), a.level->fogM(), pl);
+            if (scaled && a.depthFxReady) applyDepthFx(a, P, V);
             {
                 float R3[3] = {V[0], V[4], V[8]}, U3[3] = {V[1], V[5], V[9]};
                 a.game.drawWorldFx(VP, a.cam, R3, U3);
@@ -2531,7 +2702,7 @@ static void frame(App& a) {
             if (!a.fly) a.game.drawWeapon(a.A, a.cardboard ? a.W * 0.5f / a.H : (float)a.W / a.H, a.cam, viewF, a.level->fogColor);
         }
         memcpy(a.cam, camBase, 12);   // смещение камеры приземления — только для кадра
-        a.fpsT += dt; a.fpsN++;
+        a.fpsT += rawDt; a.fpsN++;
         if (a.fpsT > 2.f) {
             LOGI("fps %.1f, draws %d, tris %d, cam %.1f %.1f %.1f", a.fpsN / a.fpsT, drawn, tris, a.cam[0], a.cam[1], a.cam[2]);
             if (a.gameOk) LOGI("%s", a.game.status.c_str());
@@ -2547,6 +2718,15 @@ static void frame(App& a) {
         postEnd(a, zone, a.cardboard);
     }
     if (!(a.cardboard && a.level && !a.inMenu)) drawUI(a, progress);
+#ifdef HR_PC
+    if (getenv("HR_SMOKE") && a.level && a.level->ready() && a.gameOk) {
+        static int frames = 0;
+        if (++frames == 12) {
+            LOGI("smoke: game ready, %d frames, GL=%x, scale=%.2f", frames, glGetError(), a.renderScale);
+            ANativeActivity_finish(a.app->activity);
+        }
+    }
+#endif
     eglSwapBuffers(a.dpy, a.surf);
 }
 

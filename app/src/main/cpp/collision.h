@@ -17,6 +17,10 @@ public:
     bool raycast(const float* o, const float* d, float maxT, float& t) const;
     mutable float hitN[3] = {0, 0, 1};   // нормаль треугольника последнего попадания raycast (к лучу)
     size_t triCount() const { return tris.size() / 9; }
+    // Scene audit reads this index once; groupTris() per object would rescan the entire map.
+    const std::vector<int>& auditOwners() const { return owner; }
+    bool auditGroupOn(int g) const { return g >= 0 && (g >= (int)grpOff.size() || !grpOff[g]); }
+    int auditBoxCount() const { return (int)boxes.size(); }
     // группы треугольников (экземпляр уровня): скрытый/разрушенный объект не должен оставлять невидимую стену
     int curOwner = -1, curTag = -1;
     size_t groupTris(int g) const { size_t n = 0; for (int o : owner) n += o == g; return n; }

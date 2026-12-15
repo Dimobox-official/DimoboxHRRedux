@@ -26,6 +26,8 @@ struct Material {
     // как в opaque.hlsl: color = свет*диффуз + блик + Emissive*fEmissiveMultiplier + fFresnelColor*pow(1-|N.V|, fFresnelPower.x)
     std::string emissive;       // текстура свечения (Emissive = "..._e")
     GLuint etex = 0;
+    std::vector<GLuint> emisFrames; // ссылки на кадры .anim в texCache
+    float emisCycles = 1.f;
     float emisMul[3] = {1, 1, 1};
     float fres[4] = {0, 0, 0, 0};   // цвет, степень (0 — нет USE_FRESNEL)
     float baseUV[4] = {1, 1, 0, 0}; // BaseUVScaleScroll (USE_BASE_UV_SCROLL)
@@ -106,6 +108,9 @@ struct Instance {
 
 class Level {
 public:
+    // Selected before begin(); applied to diffuse textures at their first upload.
+    bool texUpscale = false;
+    int aniso = 1;
     // геометрия карты; false — ошибка (см. error)
     bool begin(const Archives& A, const std::string& rhmPath);
     // предмет: путь к модели без расширения (как Mesh в шаблонах игры) + матрица мира
@@ -126,7 +131,7 @@ public:
     }
     const char* instPath(int i) const { return i >= 0 && i < (int)inst.size() ? models[inst[i].model].path.c_str() : "level"; }
     bool instHidden(int id) const { return id >= 0 && id < (int)inst.size() && inst[id].hidden; }
-    void setHidden(int inst, bool h) { if (inst >= 0 && inst < (int)this->inst.size()) { if (h) unmerge(inst); this->inst[inst].hidden = h; col.setGroupOn(inst, !h); } }
+    void setHidden(int inst, bool h) { if (inst >= 0 && inst < (int)this->inst.size()) { if (this->inst[inst].hidden != h) shadowDirty = true; if (h) unmerge(inst); this->inst[inst].hidden = h; col.setGroupOn(inst, !h); } }
     void setMergeable(int i) { if (i >= 0 && i < (int)inst.size()) inst[i].mergeDyn = true; }
     void unmerge(int i);
     void moveInstance(int inst, const float* m);
@@ -263,15 +268,24 @@ private:
     std::vector<Instance> inst;
     std::vector<int> texQueue;
     int texDone = 0;
+    int texReported = -1, diffuseCount = 0, upscaleCount = 0;
+    size_t upscaleBytes = 0;
+    float diffuseAniso = 1.f;
     std::map<std::string, GLuint> texCache;
     std::map<std::string, std::string> nHints, sHints;   // материал -> Normal / Specular из .metabin
     GLint uNrm = -1, uHasN = -1, uEm = -1, uEmT = -1, uFres = -1, uBaseUV = -1, uEmUV = -1, uMatK = -1, uTime = -1, uEnv = -1, uEnvK = -1, uDet = -1, uDetN = -1, uDetK = -1, uDetUV = -1;
     void bindMat(const Material& mt);
+    GLint uWet = -1, uWetEnv = -1, uLowWet = -1;
+    bool lowWetActive = false;
+    GLuint wetEnv = 0;            // куб из texCache, отдельного владения нет
+    int wetEnvChecked = -1;       // число загруженных материалов на момент выбора
 
     int packMax = 0;
 public:
     bool normalMaps = true;     // карты нормалей и блики (настройка)
     bool envMaps = true;        // отражения кубов (HR_NOENV=1 — выкл, для сравнения)
+    float wetness = 0.f, ripple = 0.5f, reflectGain = 1.f;
+    bool lowCostWet = false;    // одна выборка куба для материала и воды, без ряби
     bool envDbg = false;        // HR_NOENV=2: показывать только отражение
     bool details = true;        // детальные цвет и нормали (HR_NODET=1 — выкл, для сравнения)
     float drawDist = 1.f;       // множитель дальности отсечения мелочи (настройка)
@@ -282,8 +296,12 @@ private:
     float shMat[16] = {0}, shCenter[3] = {1e9f, 1e9f, 1e9f}; bool shOk = false;
 public:
     bool sunShadows = true;          // HR_NOSHADOW=1 — выкл
+    int shadowMode = 2;
     void updateSunShadow(const float* cam);
 private:
+    int shadowBuilt = -1, shadowFailed = -1;
+    bool shadowDirty = true;
+    float shadowTime = -1, shadowSun[3] = {};
     size_t flareOccI = 0; float flareT = -1;   // проверка видимости ореолов по кругу, время прошлого кадра
     GLuint flProg = 0, flVao = 0, flVbo = 0; GLint flVP = -1, flAdd = -1;
     GLuint white = 0;

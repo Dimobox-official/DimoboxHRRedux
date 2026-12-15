@@ -68,11 +68,31 @@ void Menu::loadLevelText(const std::string& levelName) {
     LOGI("menu: загружена локализация уровня %s", levelName.c_str());
 }
 
+static constexpr int textureFilters[] = {1, 2, 4, 8, 16};
+static constexpr int frameLimits[] = {0, 30, 60, 90, 120, 144};
+
+// Use the same values for file validation and the menu. Invalid entries fall back to defaults.
+template<size_t N>
+static int graphicsChoice(const int (&options)[N], int value, bool advance) {
+    for (size_t i = 0; i < N; ++i)
+        if (options[i] == value) return options[advance ? (i + 1) % N : i];
+    return options[0];
+}
+
 void Menu::saveCfg() {
     if (cfgPath.empty()) return;
     if (FILE* f = fopen(cfgPath.c_str(), "wb")) { fprintf(f, "%d %.2f %.0f %.0f %d %d %.2f %d %d %d %d %d %.0f %.1f %.0f %d\n", flags.lang, flags.sens, flags.fov, flags.gunFov, flags.vibro ? 1 : 0, flags.nmaps ? 1 : 0,
                                                                 flags.rscale, flags.bloom ? 1 : 0, flags.dist, flags.dlights ? 1 : 0, flags.fx, flags.flares ? 1 : 0,
-                                                                flags.cbIpd, flags.cbLens, flags.cbFov, flags.cardboard ? 1 : 0); fclose(f); }
+                                                                flags.cbIpd, flags.cbLens, flags.cbFov, flags.cardboard ? 1 : 0);
+        fprintf(f, "%d %d %d %d %d %d %.2f %.2f %.2f\n", flags.shadowMode, flags.targetFps,
+                flags.detail, flags.reflection, flags.grain, flags.vignette, flags.sharpness, flags.exposure, flags.saturation);
+        fprintf(f, "%.2f %.2f %.2f %.2f %.2f\n", flags.wetness, flags.ripple, flags.reflectGain, flags.drops, flags.glow);
+        fprintf(f, "%.2f %.2f\n", flags.ao, flags.ssr);
+        fprintf(f, "%d %.2f %.2f %.2f %.2f %.2f %.2f\n", flags.fxaa, flags.contrast, flags.vignetteAmount,
+                flags.cameraBob, flags.cameraRoll, flags.cameraShake, flags.cameraSpeedFov);
+        fprintf(f, "%d %d %d %d\n", flags.texUpscale, flags.vsync, flags.aniso, flags.fpsLimit);
+        fprintf(f, "%d\n", flags.lowCostWet);
+        fclose(f); }
 }
 
 bool Menu::init(const Archives& A, Mixer* mixer, Hud* h, const std::vector<std::string>& lv) {
@@ -82,7 +102,48 @@ bool Menu::init(const Archives& A, Mixer* mixer, Hud* h, const std::vector<std::
     // настройки
     if (!cfgPath.empty()) if (FILE* f = fopen(cfgPath.c_str(), "rb")) { int l = 0, vb = 1, nm = 1, bl = 1, ds = 1, dl = 1, fx = 1, fl = 1; float se = 1, fv = 70, gf = 58, rs = 0.7f, ci = 63, cl = 0.5f, cf = 90; int cbo = 0;
       int n = fscanf(f, "%d %f %f %f %d %d %f %d %d %d %d %d %f %f %f %d", &l, &se, &fv, &gf, &vb, &nm, &rs, &bl, &ds, &dl, &fx, &fl, &ci, &cl, &cf, &cbo);
-      if (n >= 16) flags.cardboard = cbo != 0;   // Cardboard сохраняется: меню сразу в очках
+      if (n >= 16) {
+        flags.cardboard = cbo != 0;
+        int sm, fps, detail, refl, grain, vig; float sharp, exposure, sat;
+        if (fscanf(f,"%d %d %d %d %d %d %f %f %f",&sm,&fps,&detail,&refl,&grain,&vig,&sharp,&exposure,&sat)==9) {
+            flags.shadowMode = std::max(0,std::min(3,sm));
+            flags.targetFps = fps==30 || fps==60 ? fps : 0;
+            flags.detail = detail!=0; flags.reflection = refl!=0; flags.grain = grain!=0; flags.vignette = vig!=0;
+            flags.sharpness = std::max(0.f,std::min(1.f,sharp));
+            flags.exposure = std::max(.5f,std::min(1.5f,exposure));
+            flags.saturation = std::max(0.f,std::min(2.f,sat));
+            float w,r,g,d,b;
+            if (fscanf(f,"%f %f %f %f %f",&w,&r,&g,&d,&b)==5) {
+                flags.wetness = std::max(0.f,std::min(1.f,w)); flags.ripple = std::max(0.f,std::min(1.f,r));
+                flags.reflectGain = std::max(0.f,std::min(2.f,g)); flags.drops = std::max(0.f,std::min(1.f,d));
+                flags.glow = std::max(0.f,std::min(2.f,b));
+                float ao,ssr;
+                if (fscanf(f,"%f %f",&ao,&ssr)==2) {
+                    flags.ao = std::max(0.f,std::min(1.f,ao));
+                    flags.ssr = std::max(0.f,std::min(1.f,ssr));
+                    int aa;
+                    float contrast, edge, bob, roll, shake, speed;
+                    if (fscanf(f,"%d %f %f %f %f %f %f",&aa,&contrast,&edge,&bob,&roll,&shake,&speed)==7) {
+                        flags.fxaa = aa!=0;
+                        flags.contrast = std::max(.6f,std::min(1.4f,contrast));
+                        flags.vignetteAmount = std::max(0.f,std::min(1.f,edge));
+                        auto motion = [](float x) { return std::max(0.f,std::min(1.5f,x)); };
+                        flags.cameraBob = motion(bob); flags.cameraRoll = motion(roll);
+                        flags.cameraShake = motion(shake); flags.cameraSpeedFov = motion(speed);
+                        int upscale, sync, filter, cap;
+                        if (fscanf(f,"%d %d %d %d",&upscale,&sync,&filter,&cap)==4) {
+                            flags.texUpscale = upscale == 1;
+                            flags.vsync = sync != 0;
+                            flags.aniso = graphicsChoice(textureFilters,filter,false);
+                            flags.fpsLimit = graphicsChoice(frameLimits,cap,false);
+                            int simple = 0;
+                            if (fscanf(f,"%d",&simple)==1) flags.lowCostWet = simple==1;
+                        }
+                    }
+                }
+            }
+        }
+      }
       if (n >= 15) { if (fabsf(ci - 63) < 0.5f && fabsf(cl - 0.5f) < 0.01f) { ci = 69; cl = 0.3f; }   // старые значения по умолчанию (beta29–30): картинка не сводилась
         flags.cbIpd = std::max(55.f, std::min(80.f, ci)); flags.cbLens = std::max(0.f, std::min(1.f, cl)); flags.cbFov = std::max(60.f, std::min(110.f, cf)); }
       if (n >= 12) { flags.rscale = std::max(0.5f, std::min(1.f, rs)); flags.bloom = bl != 0; flags.dist = std::max(0, std::min(2, ds)); flags.dlights = dl != 0; flags.fx = fx ? 1 : 0; flags.flares = fl != 0; }
@@ -91,6 +152,15 @@ bool Menu::init(const Archives& A, Mixer* mixer, Hud* h, const std::vector<std::
       if (n >= 2) { flags.lang = l ? 1 : 0; flags.sens = se; }
       if (n >= 4) { flags.fov = std::max(55.f, std::min(110.f, fv)); flags.gunFov = std::max(40.f, std::min(90.f, gf)); }
       fclose(f); }
+#ifdef HR_PC
+    if (const char* p = getenv("HR_PRESET")) {
+        if (!strcmp(p,"eco")) flags.preset(0);
+        if (!strcmp(p,"atom")) flags.atomPreset();
+        if (!strcmp(p,"balanced")) flags.preset(1);
+        if (!strcmp(p,"high")) flags.preset(2);
+        if (!strcmp(p,"rain")) flags.rainPreset();
+    }
+#endif
     static const char* LANG[2] = {"ru", "en"};
     for (int li = 0; li < 2; li++)
     for (const std::string& f : {std::string("data/localisation_unicode/") + LANG[li] + "/original/ui.uni", std::string("data/localisation_unicode/") + LANG[li] + "/redux_ui.uni",
@@ -267,6 +337,12 @@ static bool optRange(int id, float& lo, float& hi, float& st) {
     case 23: lo = 40; hi = 90; st = 5; return true;
     case 30: lo = 0.5f; hi = 1.0f; st = 0.1f; return true;
     case 32: lo = 0; hi = 2; st = 1; return true;
+    case 60: case 63: case 64: case 66: case 68: case 69: lo = 0; hi = 1; st = .1f; return true;
+    case 61: lo = .5f; hi = 1.5f; st = .05f; return true;
+    case 62: case 65: case 67: lo = 0; hi = 2; st = .1f; return true;
+    case 70: lo = .6f; hi = 1.4f; st = .01f; return true;
+    case 71: lo = 0; hi = 1; st = .02f; return true;
+    case 72: case 73: case 74: case 75: lo = 0; hi = 1.5f; st = .1f; return true;
     case 37: lo = 55; hi = 80; st = 1; return true;      // Cardboard: расстояние между линзами, мм
     case 38: lo = 0; hi = 1; st = 0.1f; return true;     // Cardboard: коррекция линз
     case 39: lo = 60; hi = 110; st = 5; return true;     // Cardboard: обзор
@@ -274,6 +350,22 @@ static bool optRange(int id, float& lo, float& hi, float& st) {
     return false;
 }
 static float* optPtr(DebugFlags& f, int id) {
+    if (id == 70) return &f.contrast;
+    if (id == 71) return &f.vignetteAmount;
+    if (id == 72) return &f.cameraBob;
+    if (id == 73) return &f.cameraRoll;
+    if (id == 74) return &f.cameraShake;
+    if (id == 75) return &f.cameraSpeedFov;
+    if (id == 60) return &f.sharpness;
+    if (id == 61) return &f.exposure;
+    if (id == 62) return &f.saturation;
+    if (id == 63) return &f.wetness;
+    if (id == 64) return &f.ripple;
+    if (id == 65) return &f.reflectGain;
+    if (id == 66) return &f.drops;
+    if (id == 67) return &f.glow;
+    if (id == 68) return &f.ao;
+    if (id == 69) return &f.ssr;
     return id == 20 ? &f.sens : id == 22 ? &f.fov : id == 23 ? &f.gunFov : id == 30 ? &f.rscale : id == 37 ? &f.cbIpd : id == 38 ? &f.cbLens : id == 39 ? &f.cbFov : nullptr;
 }
 float Menu::optGet(int id) const {
@@ -323,7 +415,8 @@ void Menu::buildPages() {
     Page o; o.title = str("UI_menu_options", en ? "Options" : "Настройка"); o.large = true;
     o.items = {SL(en ? "Sensitivity" : "Чувствительность", 20, "%.1f", flags.sens), SL(en ? "Camera FOV" : "Обзор камеры", 22, "%.0f", flags.fov),
                SL(en ? "Weapon FOV" : "Обзор оружия", 23, "%.0f", flags.gunFov), CB(T("Вибрация", "Vibration"), 24, flags.vibro),
-               CH(T("Язык", "Language"), 21, T("Русский", "English")), {T("Графика", "Graphics"), 7}, {back, 0}};
+               CH(T("Язык", "Language"), 21, T("Русский", "English")), {T("Графика", "Graphics"), 7},
+               {T("Движение камеры", "Camera motion"), 17}, {"VR (Cardboard)", 9}, {back, 0}};
     pages.push_back(o);
     // 3 — дополнительно: об игре и порте
     Page x; x.title = str("UI_menu_extras", en ? "Extras" : "Дополнительно");
@@ -340,7 +433,7 @@ void Menu::buildPages() {
                CB(T("Свет вспышек", "Dyn. lights"), 33, flags.dlights),
                CB(T("Эффекты: много", "Effects: high"), 34, flags.fx != 0),
                CB(T("Ореолы ламп", "Flares"), 35, flags.flares),
-               {"VR (Cardboard)", 9},
+               {T("Ещё настройки", "Advanced"), 13},
                {back, 4}};
     pages.push_back(g);
     // 5 — каналы автора порта
@@ -353,8 +446,68 @@ void Menu::buildPages() {
                SL(T("Между линзами", "Lens spacing"), 37, "%.0f mm", flags.cbIpd),
                SL(T("Коррекция линз", "Lens correction"), 38, "%.0f%%", flags.cbLens * 100),
                SL(T("Обзор", "Field of view"), 39, "%.0f", flags.cbFov),
-               {back, 7}};
+               {back, 4}};
     pages.push_back(v);
+    Page adv; adv.large = true; adv.title = T("Качество", "Quality");
+    const char* shadows[4][2] = {{"выкл","off"},{"1024","1024"},{"2048","2048"},{"Динамика","Dynamic"}};
+    adv.items = {
+        {T("Профили", "Presets"),14},
+        CH(T("Тени солнца","Sun shadows"),40,shadows[flags.shadowMode][en]),
+        CH(T("Автомасштаб","Auto scale"),41,flags.targetFps ? std::to_string(flags.targetFps)+" FPS" : off),
+        {T("Текстуры и экран","Textures and display"),19},
+        CB(T("Отражения","Reflections"),43,flags.reflection),
+        {T("Цвет и резкость","Color and sharpness"),15}, {T("Дождь и лужи","Rain and puddles"),16},
+        {T("Экранные эффекты","Screen effects"),18}, {back,7}};
+    pages.push_back(adv);
+    Page presets; presets.large = true; presets.title = T("Профили","Presets");
+    presets.items = {{T("Экономия","Economy"),46},{T("Atom с отражениями","Atom reflections"),55},{T("Баланс","Balanced"),47},{T("Высокое","High"),48},
+        {T("Ночной дождь","Night rain"),49},{T("Сбросить графику","Reset graphics"),53},{back,13}};
+    pages.push_back(presets);
+    Page color; color.large = true; color.title = T("Изображение","Image");
+    color.items = {SL(T("Резкость","Sharpen"),60,"%.0f%%",flags.sharpness*100),
+        SL(T("Яркость","Exposure"),61,"%.0f%%",flags.exposure*100),
+        SL(T("Контраст","Contrast"),70,"%.0f%%",flags.contrast*100),
+        SL(T("Насыщенность","Saturation"),62,"%.0f%%",flags.saturation*100),
+        SL(T("Сила свечения","Bloom strength"),67,"%.0f%%",flags.glow*100),
+        SL(T("Тени SSAO","Ambient occlusion"),68,"%.0f%%",flags.ao*100),
+        {back,13}};
+    pages.push_back(color);
+    Page rain; rain.large = true; rain.title = T("Дождь","Rain");
+    rain.items = {SL(T("Лужи","Puddles"),63,"%.0f%%",flags.wetness*100),
+        SL(T("Рябь","Ripples"),64,"%.0f%%",flags.ripple*100),
+        SL(T("Отражения","Reflection gain"),65,"%.0f%%",flags.reflectGain*100),
+        SL(T("Отражения SSR","Screen reflections"),69,"%.0f%%",flags.ssr*100),
+        CB(T("Упрощённые лужи","Simple puddles"),81,flags.lowCostWet),
+        SL(T("Капли на линзе","Lens drops"),66,"%.0f%%",flags.drops*100),{back,13}};
+    pages.push_back(rain);
+    Page motion; motion.large = true; motion.title = T("Движение камеры","Camera motion");
+    motion.items = {
+        SL(T("При ходьбе","Head bob"),72,"%.0f%%",flags.cameraBob*100),
+        SL(T("Наклон","Roll"),73,"%.0f%%",flags.cameraRoll*100),
+        SL(T("Тряска","Shake"),74,"%.0f%%",flags.cameraShake*100),
+        SL(T("Обзор на бегу","Speed FOV"),75,"%.0f%%",flags.cameraSpeedFov*100),
+        {T("Сбросить движение","Reset motion"),54},{back,4}};
+    pages.push_back(motion);
+    Page screen; screen.large = true; screen.title = T("Экранные эффекты","Screen effects");
+    screen.items = {
+        CB(T("Сглаживание FXAA","FXAA"),76,flags.fxaa),
+        CB(T("Зерно","Grain"),44,flags.grain),
+        CB(T("Виньетка","Vignette"),45,flags.vignette),
+        SL(T("Затемнение краёв","Edge shading"),71,"%.0f%%",flags.vignetteAmount*100),
+        {back,13}};
+    pages.push_back(screen);
+    Page display; display.large = true; display.title = T("Текстуры и экран","Textures and display");
+    display.items = {
+#ifdef HR_PC
+        CB(T("Синхронизация VSync","Vertical sync"),78,flags.vsync),
+#endif
+        CH(T("Лимит FPS","Frame limit"),80,flags.fpsLimit ? std::to_string(flags.fpsLimit)+" FPS" : off),
+        CB(T("Детали","Detail maps"),42,flags.detail),
+        CH(T("Анизотропия","Anisotropy"),79,flags.aniso > 1 ? std::to_string(flags.aniso)+"x" : off),
+        CB(T("Апскейл текстур","Upscale textures"),77,flags.texUpscale),
+        {T("Текстуры при загрузке карты","Textures apply on map load"),-1,false},
+        {back,13}};
+    pages.push_back(display);
 }
 
 void Menu::storyCue(bool opening) {
@@ -422,7 +575,7 @@ void Menu::showPage(int p) {
 
 void Menu::activate(int id) {
     if (id < 0) return;
-    bool toggle = (id >= 10 && id <= 12) || (id >= 20 && id <= 40);
+    bool toggle = (id >= 10 && id <= 12) || (id >= 20 && id <= 45) || (id >= 60 && id <= 80);
     if (toggle) sfx(sAccept.ok() ? sAccept : sClick, 0.8f); else { sfx(sClick, 0.8f); sfx(sButton, 0.5f); }
     int to = -1;
     if (id == 0) to = 0;
@@ -434,13 +587,37 @@ void Menu::activate(int id) {
     else if (id == 1) pending.type = MenuAction::Resume;
     else if (id == 8) to = 5;
     else if (id == 9) to = 6;
+    else if (id >= 13 && id <= 19) to = id - 6;
+    else if ((id >= 46 && id <= 49) || id == 53 || id == 55) {
+        if (id == 53) flags.resetGraphics();
+        else if (id == 55) flags.atomPreset();
+        else if (id == 49) flags.rainPreset();
+        else flags.preset(id-46);
+        buildPages(); saveCfg(); to = 4;
+    }
+    else if (id == 54) {
+        flags.cameraBob = flags.cameraRoll = flags.cameraShake = flags.cameraSpeedFov = 1.f;
+        refresh(); saveCfg(); return;
+    }
     else if (id >= 50 && id <= 51) {   // ссылки открываются сразу, меню остаётся
         static const char* U[2] = {"https://t.me/dimobox_official", "https://youtube.com/@dimabox_tests?si=pMzCXmGqoJBdf9gi"};
         urlReq = U[id - 50];
         return;
     }
     else if (id >= 100) { pending.type = MenuAction::StartLevel; pending.level = id - 100; }
-    else if (id == 10 || id == 11 || id == 12 || id == 20 || id == 21 || id == 22 || id == 23 || id == 24 || id == 25 || (id >= 30 && id <= 39)) {   // переключатели — без смены страницы
+    else if (id == 10 || id == 11 || id == 12 || id == 20 || id == 21 || id == 22 || id == 23 || id == 24 || id == 25 || (id >= 30 && id <= 45) || (id >= 60 && id <= 81)) {
+        if (id == 81) flags.lowCostWet = !flags.lowCostWet;
+        if (id == 76) flags.fxaa = !flags.fxaa;
+        if (id == 77) flags.texUpscale = !flags.texUpscale;
+        if (id == 78) flags.vsync = !flags.vsync;
+        if (id == 79) flags.aniso = graphicsChoice(textureFilters,flags.aniso,true);
+        if (id == 80) flags.fpsLimit = graphicsChoice(frameLimits,flags.fpsLimit,true);
+        if (id == 40) flags.shadowMode = (flags.shadowMode + 1) % 4;
+        if (id == 41) flags.targetFps = (flags.targetFps + 30) % 90;
+        if (id == 42) flags.detail = !flags.detail;
+        if (id == 43) flags.reflection = !flags.reflection;
+        if (id == 44) flags.grain = !flags.grain;
+        if (id == 45) flags.vignette = !flags.vignette;
         if (id == 24) flags.vibro = !flags.vibro;
         if (id == 25) flags.nmaps = !flags.nmaps;
         if (id == 30) { flags.rscale += 0.1f; if (flags.rscale > 1.05f) flags.rscale = 0.5f; flags.rscale = roundf(flags.rscale * 10) / 10; }
@@ -450,7 +627,14 @@ void Menu::activate(int id) {
         if (id == 34) flags.fx ^= 1;
         if (id == 35) flags.flares = !flags.flares;
         if (id == 36) flags.cardboard = !flags.cardboard;
-        if (id >= 37 && id <= 39) { float lo, hi, st; optRange(id, lo, hi, st); float& v = *optPtr(flags, id); v += st; if (v > hi + st * 0.5f) v = lo; }
+        if ((id >= 37 && id <= 39) || (id >= 60 && id <= 75)) {
+            float lo, hi, st;
+            if (optRange(id, lo, hi, st)) {
+                float& v = *optPtr(flags, id);
+                v = lo + (roundf((v-lo)/st)+1.f)*st;
+                if (v > hi + st*.5f) v = lo;
+            }
+        }
         if (id == 22) { flags.fov += 5; if (flags.fov > 110.5f) flags.fov = 55; }
         if (id == 23) { flags.gunFov += 5; if (flags.gunFov > 90.5f) flags.gunFov = 40; }
         if (id == 21) flags.lang ^= 1;
@@ -553,7 +737,7 @@ void Menu::key(int k) {
     } else if (k == 3) {
         if (hot >= 0 && hot < n && hotT > 0 && its[hot].enabled) { hotT = 0.25f; activate(its[hot].id); }
     } else if (k == 4) {
-        if (page != 0) activate(0);
+        if (page != 0) activate(n ? its.back().id : 0);   // тот же родитель, что у кнопки «Назад»
         else if (n && its[0].enabled) activate(its[0].id);   // «Продолжить игру»
     }
 }

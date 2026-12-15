@@ -1,4 +1,4 @@
-﻿// HR Redux Mobile — уровень. Автор: dimobox
+// HR Redux Mobile — уровень. Автор: dimobox
 // .rhm:     'RHM ' u32 ver u32 hash u32 0 | вершины по 32 байта | u16 индексы
 //           вершина: f32 pos[3], u32 tangent, u8 color[4], u32 normal(10:10:10), f16 uv[2], u32 pad
 // .metabin: u32 indexCount, vertexCount, subCount @0x1C; sub: u32 len, name, f32 bbox[6], u32 vStart, iStart, triCount, vRemain, i32 parent
@@ -6,11 +6,13 @@
 #include "dds.h"
 #include <algorithm>
 #include <set>
+#include <sstream>
 #include <chrono>
 #include <tuple>
 #include <cmath>
 #include <cstring>
 #include <android/log.h>
+#include "upscale_diffuse.inc"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "HRMobile", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "HRMobile", __VA_ARGS__)
 
@@ -52,7 +54,7 @@ float hrSunShadow(vec3 P) {
   vec4 s = uSunVP * vec4(P, 1.0);
   vec3 c = s.xyz * 0.5 + 0.5;
   if (any(lessThan(c, vec3(0.0))) || any(greaterThan(c, vec3(1.0)))) return 1.0;
-  float o = 1.0 / 2048.0;
+  float o = 1.0 / float(textureSize(uSunSh, 0).x);
   c.z -= 0.0015;
   float sh = texture(uSunSh, c + vec3(-o, -o, 0.0)) + texture(uSunSh, c + vec3(o, -o, 0.0))
            + texture(uSunSh, c + vec3(-o, o, 0.0)) + texture(uSunSh, c + vec3(o, o, 0.0));
@@ -174,11 +176,35 @@ uniform vec4 uMatK;       // fSpecularMultiplier, без освещения, м�
 uniform float uTime;
 uniform samplerCube uEnv; // куб отражения (EnvMap)
 uniform vec4 uEnvK;       // fEnvMapMultiplier: сила, смешение нормали, степень; есть куб
+uniform samplerCube uWetEnv; // куб уровня, если у материала нет своего
+uniform vec4 uWet;           // влажность, рябь, яркость отражения, есть куб уровня
+uniform bool uLowWet;
 uniform sampler2D uDet, uDetN;   // Detail, DetailNormal
-uniform vec4 uDetK;       // есть Detail, есть DetailNormal, fDetailNormalScale
+uniform vec4 uDetK;       // есть Detail, есть DetailNormal, fDetailNormalScale, допускает лужи
 uniform vec4 uDetUV;      // DetailNormalUVScaleScroll
 out vec4 o;
 )") + HR_LIGHT_GLSL + R"(
+// Координаты в метрах. Одна маска на соседних участках пола, без швов на границах UV.
+float wetNoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f*f*(3.0 - 2.0*f);
+  vec4 h = fract(dot(i, vec2(0.1031, 0.11369)) + vec4(0.0, 0.1031, 0.11369, 0.21679));
+  h *= h + 33.33;
+  h = fract(h * (h + 19.19));
+  return mix(mix(h.x,h.y,f.x), mix(h.z,h.w,f.x), f.y);
+}
+vec2 wetRipple(vec2 p) {
+  vec2 cell = floor(p);
+  vec3 seed = fract(cell.xyx * vec3(0.1031,0.1030,0.0973));
+  seed += dot(seed, seed.yzx + 33.33);
+  seed = fract((seed.xxy + seed.yzz) * seed.zyx);
+  float phase = fract(uTime * 1.5 + seed.z);
+  vec2 delta = fract(p) - 0.5 - (seed.xy - 0.5) * 0.32;
+  float r = length(delta);
+  float wave = (r - phase * 0.28) * 18.0;
+  float pulse = wave * max(0.0, 1.0 - wave*wave);
+  return delta * (pulse * phase * (1.0 - phase) / max(r, 0.008));
+}
 void main(){
   vec2 uv = vUV * uBaseUV.xy + uBaseUV.zw * uTime;
   vec4 c = texture(uTex, uv);
@@ -214,15 +240,64 @@ void main(){
     }
   }
   gUnlit = uMatK.y;
+  vec3 cubeColor = vec3(0.0);
   if (uEnvK.w > 0.5) {   // EnvReflection: reflect(viewDir, N).xzy — мир Z вверх, куб Y вверх
     vec3 ne = normalize(mix(n0, n, uEnvK.y));
-    vec3 e = texture(uEnv, reflect(normalize(vW - uCam), ne).xzy).rgb;
-    e = pow(e, vec3(uEnvK.z)) * uEnvK.x;
+    cubeColor = texture(uEnv, reflect(normalize(vW - uCam), ne).xzy).rgb;
+    vec3 e = pow(cubeColor, vec3(uEnvK.z)) * uEnvK.x;
     if (uMatK.w > 0.5) e = dot(e, vec3(0.299, 0.587, 0.114)) * c.rgb;
     gEnv = e * envMask;
   }
   if (uEm.w > 0.5) gEmis = texture(uEmT, vUV * uEmUV.xy + uEmUV.zw * uTime).rgb * uEm.rgb;
   if (uFres.w > 0.0) gEmis += uFres.rgb * pow(1.0 - abs(dot(n, normalize(uCam - vW))), uFres.w);
+  if (uLowWet) {
+    // Two folded world-space grids form a continuous mask without a texture, hash or time input.
+    // Reuse the material lookup above. Only materials without a cube sample the level fallback.
+    if (uDetK.w > 0.5 && n0.z > .95 && dc < 18.0 && uCam.z > vW.z &&
+        (uEnvK.w > .5 || uWet.w > .5)) {
+      vec2 a = fract(mat2(.32,.11,-.17,.23)*vW.xy);
+      vec2 b = fract(mat2(.14,-.38,.29,.12)*vW.xy+vec2(.23,.64));
+      float basin = dot(a*(1.0-a),vec2(1.34,.86))+dot(b*(1.0-b),vec2(.73,1.07));
+      float pool = uWet.x*smoothstep(.72,.86,basin+.12*uWet.x)
+                       *smoothstep(.95,.995,n0.z)*(1.0-smoothstep(7.0,18.0,dc));
+      if (pool > .002) {
+        vec3 viewDir = (uCam-vW)/max(dc,.001);
+        float grazing = 1.0-clamp(dot(viewDir,n0),0.0,1.0);
+        float f2 = grazing*grazing;
+        float fresnel = .045+.955*f2*f2*grazing;
+        if (uEnvK.w < .5)
+          cubeColor = textureLod(uWetEnv,reflect(-viewDir,n0).xzy,1.0).rgb;
+        gEnv = mix(gEnv,cubeColor*(fresnel*uWet.z),pool);
+        c.rgb *= 1.0-pool*(.16+.76*fresnel);
+      }
+    }
+  } else if (uWet.x > 0.0 && uDetK.w > 0.5 && n0.z > 0.93 && dc < HR_SPEC_FAR && uCam.z > vW.z) {
+    float film = uWet.x * smoothstep(0.93, 0.995, n0.z) * (1.0 - smoothstep(HR_SPEC_NEAR, HR_SPEC_FAR, dc));
+    vec2 pos = vW.xy;
+    float basin = wetNoise(pos * 0.58) * 0.67 + wetNoise(mat2(1.9,1.4,-1.4,1.9) * pos) * 0.33;
+    float pool = film * smoothstep(0.59, 0.70, basin + 0.27 * uWet.x);
+    c.rgb *= 1.0 - 0.13 * film - 0.23 * pool;
+    if (pool > 0.001) {
+      vec2 slope = 0.04 * n.xy;
+      if (uWet.y > 0.0 && dc < 13.0)
+        slope += wetRipple(pos * 1.85) * (uWet.y * (1.0 - smoothstep(7.0, 13.0, dc)));
+      vec3 waterN = normalize(vec3(slope, 1.0));
+      n = normalize(mix(n, waterN, pool * 0.92));
+      gView = (uCam - vW) / max(0.001, dc);
+      gSpecP = mix(gSpecP, 98.0, pool);
+      gSpecK = mix(gSpecK, 0.48 * uWet.z, pool);
+      if (uWet.z > 0.0 && (uEnvK.w > 0.5 || uWet.w > 0.5)) {
+        float grazing = 1.0 - clamp(dot(waterN,gView), 0.0, 1.0);
+        float f2 = grazing * grazing;
+        float fresnel = 0.045 + 0.955 * f2*f2*grazing;
+        vec3 dir = reflect(-gView, waterN).xzy;
+        float lod = 1.65 - 1.4 * pool;
+        vec3 sky = uEnvK.w > 0.5 ? textureLod(uEnv, dir, lod).rgb : textureLod(uWetEnv, dir, lod).rgb;
+        gEnv = mix(gEnv, sky * (fresnel * uWet.z), pool);
+        c.rgb *= 1.0 - pool * fresnel;
+      }
+    }
+  }
   vec3 lit = hrLight(c.rgb, n, vW);
   float fog = 1.0 - exp(-uFogD * dc);
   lit = mix(lit, uFog, clamp(fog, 0.0, uFogM));
@@ -231,17 +306,40 @@ void main(){
 })";
 }
 
+#ifdef HR_PC
+bool pcGLSL330();
+// Все встроенные шейдеры движка проходят через compileProgram. Сохраняем
+// номера строк и оставшуюся часть строки после "precision ...;" у UI и FX.
+static std::string desktopShader(const char* source) {
+    std::string s(source);
+    if (s.compare(0, 15, "#version 300 es") == 0) s.replace(0, 15, "#version 330 core");
+    const char* remove[] = {"precision mediump float;", "precision highp float;", "precision highp int;",
+                            "highp ", "mediump ", "lowp "};
+    for (auto token : remove) {
+        size_t len = strlen(token), i = 0;
+        while ((i = s.find(token, i)) != std::string::npos) s.erase(i, len);
+    }
+    return s;
+}
+#endif
+
 GLuint compileProgram(const char* vs, const char* fs) {
     auto sh = [](GLenum t, const char* s) {
+#ifdef HR_PC
+        std::string converted;
+        if (pcGLSL330()) { converted = desktopShader(s); s = converted.c_str(); }
+#endif
         GLuint h = glCreateShader(t);
         glShaderSource(h, 1, &s, nullptr); glCompileShader(h);
         GLint ok; glGetShaderiv(h, GL_COMPILE_STATUS, &ok);
-        if (!ok) { char log[1024]; glGetShaderInfoLog(h, 1024, nullptr, log); LOGE("shader: %s", log); }
+        if (!ok) { char log[1024]{}; glGetShaderInfoLog(h, 1024, nullptr, log); LOGE("shader: %s %.18s %s", t == GL_VERTEX_SHADER ? "VS" : "FS", s, log); }
         return h;
     };
     GLuint p = glCreateProgram();
-    glAttachShader(p, sh(GL_VERTEX_SHADER, vs)); glAttachShader(p, sh(GL_FRAGMENT_SHADER, fs));
+    GLuint v = sh(GL_VERTEX_SHADER, vs), f = sh(GL_FRAGMENT_SHADER, fs);
+    glAttachShader(p, v); glAttachShader(p, f);
     glLinkProgram(p);
+    glDeleteShader(v); glDeleteShader(f);
     GLint ok; glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) { char log[1024]; glGetProgramInfoLog(p, 1024, nullptr, log); LOGE("link: %s", log); }
     return p;
@@ -415,7 +513,12 @@ int Level::material(const Archives& A, const std::string& dir, const std::string
             if (mt.alphaRef <= 0.f || mt.alphaRef >= 0.99f) { mt.blend = true; mt.alphaRef = 0.f; }   // смешивание, а не отсечение
         }
     }
-    mt.skip = lname.find("rain") != std::string::npos || lname.find("collision") != std::string::npos || lname.find("colision") != std::string::npos ||
+    // У дождя есть служебные блокеры и прозрачные слои. Поиск подстроки "rain"
+    // также удалял лифт train_lift, весь tk_train и пол plac_boss2_no_rain.
+    const bool rainBlock = lname.rfind("rainblock", 0) == 0 || lname.rfind("rain_block", 0) == 0 ||
+                           lname == "camera_rain_plane" || sh == "rainbox";
+    const bool rainLayer = lname == "trickle_rain" || lname == "rain" || lname == "rain_capsule" || lname == "rain_body";
+    mt.skip = rainBlock || (rainLayer && !mt.blend) || lname.find("collision") != std::string::npos || lname.find("colision") != std::string::npos ||
               lname.rfind("shadowcaster", 0) == 0 || lname.rfind("walkmesh", 0) == 0 || lname.find("occluder") != std::string::npos ||
               lname.find("invisible") != std::string::npos || sh == "invisible" ||
               lname.rfind("invis", 0) == 0 || lname.empty() || lname.find("blocker") != std::string::npos ||
@@ -423,16 +526,18 @@ int Level::material(const Archives& A, const std::string& dir, const std::string
     if (water) mt.blend = true;
     {
         int grp = props.count("PhysicsCollisionGroup") ? atoi(props["PhysicsCollisionGroup"].c_str()) : -1;
-        mt.noCol = mt.skip || grp == 0 || grp == 3 || grp == 5 || grp == 6 || water || lname.find("floating_crap") != std::string::npos;
+        mt.noCol = mt.skip || rainLayer || grp == 0 || grp == 3 || grp == 5 || grp == 6 || water || lname.find("floating_crap") != std::string::npos;
         if (props.count("NoDraw") && atoi(props["NoDraw"].c_str()) != 0) mt.skip = true;   // не рисуется; столкновения — по группе
         // shadowcaster / occluder: NoDraw-заготовки только для теней и отсечения — в .mopp они есть, но сталкиваться не должны
         // (крупнее видимой геометрии — невидимые стены на путях: аудит, 12 случаев)
-        mt.moppOff = grp == 0 || grp == 3 || grp == 5 || grp == 6 || water || lname.find("rain") != std::string::npos ||
+        mt.moppOff = grp == 0 || grp == 3 || grp == 5 || grp == 6 || water || rainBlock || rainLayer ||
                      lname.rfind("shadowcaster", 0) == 0 || lname.find("occluder") != std::string::npos ||
                      lname.rfind("walkmesh", 0) == 0 || lname.rfind("nav_", 0) == 0 || lname.find("trigger") != std::string::npos ||
                      lname.find("floating_crap") != std::string::npos;
     }
     if (mt.skip && getenv("HR_AUDIT")) LOGI("audit: служебный материал '%s' shader '%s' tex '%s' (%s)", name.c_str(), sh.c_str(), mt.diffuse.c_str(), mp.c_str());
+    if (!mt.skip && lname.find("rain") != std::string::npos && getenv("HR_AUDIT"))
+        LOGI("audit: visible '%s' tex '%s' mopp %d (%s)", name.c_str(), mt.diffuse.c_str(), !mt.moppOff, dir.c_str());
     mt.surfaceFallback = fallbackSurface(lname + " " + dir, mt.blend, mt.decal);
     if (!mt.skip && mt.diffuse[0] != '#' && A.findTexture(mt.diffuse).empty())
         LOGI("material fallback: %s (%s) @ %s", name.c_str(), mt.diffuse.c_str(), dir.c_str());
@@ -626,7 +731,31 @@ static void xform(const float* m, const float* p, float* r) {
     for (int i = 0; i < 3; i++) r[i] = m[i] * p[0] + m[4 + i] * p[1] + m[8 + i] * p[2] + m[12 + i];
 }
 
+static float diffuseFilterLimit(int request) {
+    if (request<=1) return 1.f;
+#ifdef HR_PC
+    if (!glGetFloatv || !glGetStringi || !glTexParameterf) return 1.f;
+#endif
+    GLint major=0,minor=0,n=0;
+    glGetIntegerv(GL_MAJOR_VERSION,&major);
+    glGetIntegerv(GL_MINOR_VERSION,&minor);
+    const char* version=(const char*)glGetString(GL_VERSION);
+    const bool desktop=version && !strstr(version,"OpenGL ES");
+    bool supported=desktop && (major>4 || (major==4 && minor>=6));
+    if (!supported) glGetIntegerv(GL_NUM_EXTENSIONS,&n);
+    for (GLint i=0;i<n && !supported;++i) {
+        const char* ext=(const char*)glGetStringi(GL_EXTENSIONS,i);
+        supported=ext && (!strcmp(ext,"GL_EXT_texture_filter_anisotropic") ||
+                          !strcmp(ext,"GL_ARB_texture_filter_anisotropic"));
+    }
+    if (!supported) return 1.f;
+    GLfloat limit=1.f;
+    glGetFloatv(0x84FF,&limit); // GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+    return limit>1.f ? std::min(limit,(float)std::min(request,16)) : 1.f;
+}
+
 bool Level::begin(const Archives& A, const std::string& rhmPath) {
+    diffuseAniso=diffuseFilterLimit(aniso);
     path = rhmPath;
     prog = compileProgram(VS, levelFS().c_str());
     uVP = glGetUniformLocation(prog, "uVP"); uModel = glGetUniformLocation(prog, "uModel");
@@ -636,6 +765,8 @@ bool Level::begin(const Archives& A, const std::string& rhmPath) {
     uEm = glGetUniformLocation(prog, "uEm"); uEmT = glGetUniformLocation(prog, "uEmT"); uFres = glGetUniformLocation(prog, "uFres");
     uBaseUV = glGetUniformLocation(prog, "uBaseUV"); uEmUV = glGetUniformLocation(prog, "uEmUV"); uMatK = glGetUniformLocation(prog, "uMatK"); uTime = glGetUniformLocation(prog, "uTime");
     uEnv = glGetUniformLocation(prog, "uEnv"); uEnvK = glGetUniformLocation(prog, "uEnvK");
+    uWet = glGetUniformLocation(prog, "uWet"); uWetEnv = glGetUniformLocation(prog, "uWetEnv");
+    uLowWet = glGetUniformLocation(prog, "uLowWet");
     uDet = glGetUniformLocation(prog, "uDet"); uDetN = glGetUniformLocation(prog, "uDetN");
     uDetK = glGetUniformLocation(prog, "uDetK"); uDetUV = glGetUniformLocation(prog, "uDetUV");
     uFog = glGetUniformLocation(prog, "uFog"); uFogD = glGetUniformLocation(prog, "uFogD"); uFogM = glGetUniformLocation(prog, "uFogM");
@@ -715,14 +846,15 @@ void Level::unmerge(int i) {
     if (!in.merged || !in.mergeDyn) return;
     in.merged = false;
     if (!bibo || in.ranges.empty()) return;
-    glBindVertexArray(0);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bibo);
+    // В desktop core привязка индексного буфера при VAO 0 недопустима.
+    // Обновление через COPY_WRITE не меняет индексный буфер текущего VAO.
+    glBindBuffer(GL_COPY_WRITE_BUFFER, bibo);
     static std::vector<uint32_t> zeros;
     for (auto& r : in.ranges) {
         if (zeros.size() < r.second) zeros.assign(r.second, 0);
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, r.first * 4ull, r.second * 4ull, zeros.data());   // вырожденные треугольники
+        glBufferSubData(GL_COPY_WRITE_BUFFER, r.first * 4ull, r.second * 4ull, zeros.data());   // вырожденные треугольники
     }
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
     in.ranges.clear();
 }
 
@@ -731,6 +863,7 @@ void Level::moveInstance(int i, const float* m) {
     unmerge(i);
     Instance& in = inst[i];
     const Model& md = models[in.model];
+    if (shadowMode == 3 && memcmp(in.m, m, 64)) shadowDirty = true;
     memcpy(in.m, m, 64);
     float c[3] = {(md.bmin[0] + md.bmax[0]) / 2, (md.bmin[1] + md.bmax[1]) / 2, (md.bmin[2] + md.bmax[2]) / 2};
     xform(m, c, in.c);
@@ -875,8 +1008,9 @@ void Level::finishCollision() {
 }
 
 // 2D-текстура по имени с кешем (0 — нет); nm: карта нормалей — DXT5nm (X в альфе) переводится в RG
-static GLuint loadTex2D(const Archives& A, std::map<std::string, GLuint>& cache, const std::string& name, int maxSize, bool nm) {
-    std::string k = (nm ? "nm:" : "t:") + lower(name);
+static GLuint loadTex2D(const Archives& A, std::map<std::string, GLuint>& cache, const std::string& name, int maxSize, bool nm,
+                        const char* role = "detail") {
+    std::string k = (nm ? "nm:" : "t:") + std::to_string(maxSize) + ":" + lower(name);
     auto it = cache.find(k);
     if (it != cache.end()) return it->second;
     GLuint t = 0;
@@ -895,14 +1029,13 @@ static GLuint loadTex2D(const Archives& A, std::map<std::string, GLuint>& cache,
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    } else LOGI("detail missing: %s", name.c_str());
+    } else LOGI("%s missing: %s", role, name.c_str());
     cache[k] = t;
     return t;
 }
 
 float Level::loadStep(const Archives& A, int budgetMs) {
     auto t0 = std::chrono::steady_clock::now();
-    static bool aniso = strstr((const char*)glGetString(GL_EXTENSIONS), "GL_EXT_texture_filter_anisotropic") != nullptr;
     while (texDone < (int)texQueue.size()) {
         Material& mt = mats[texQueue[texDone++]];
         const std::string name = lower(mt.diffuse);
@@ -921,6 +1054,13 @@ float Level::loadStep(const Archives& A, int budgetMs) {
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             } else if (!p.empty() && A.read(p, d) && decodeDDS(d, img, 1024)) {
+                ++diffuseCount;
+                if (texUpscale && !mt.blend && !mt.decal && !mt.unlit && mt.alphaRef<=0.f &&
+                    p.find("/hud/")==std::string::npos && p.find("/gui/")==std::string::npos &&
+                    diffuse2x::apply(img,upscaleBytes)) {
+                    if (++upscaleCount<=4 || getenv("HR_AUDIT"))
+                        LOGI("diffuse 2x: %s %dx%d -> %dx%d",p.c_str(),img.w/2,img.h/2,img.w,img.h);
+                }
                 glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, img.w, img.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.rgba.data());
                 glGenerateMipmap(GL_TEXTURE_2D);
@@ -928,7 +1068,7 @@ float Level::loadStep(const Archives& A, int budgetMs) {
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-                if (aniso) glTexParameterf(GL_TEXTURE_2D, 0x84FE, 4.0f);
+                if (diffuseAniso>1.f) glTexParameterf(GL_TEXTURE_2D,0x84FE,diffuseAniso);
             } else LOGI("texture missing: %s (%s) — %s", mt.diffuse.c_str(), mt.name.c_str(), p.empty() ? "нет файла" : "не декодируется");
             texCache[key] = t; mt.tex = t;
         }
@@ -938,25 +1078,22 @@ float Level::loadStep(const Archives& A, int budgetMs) {
             if (it == texCache.end()) it = texCache.emplace(fallback, makeSurfaceTexture(mt.surfaceFallback)).first;
             mt.tex = it->second;
         }
-        if (!mt.emissive.empty()) {   // карта свечения: как цвет, с кешем по имени
-            std::string ek = lower(mt.emissive);
-            auto ec = texCache.find(ek);
-            if (ec != texCache.end()) mt.etex = ec->second == white ? 0 : ec->second;
-            else {
-                GLuint t = 0;
-                std::string p = A.findTexture(ek);
-                std::vector<uint8_t> d; Image img;
-                if (!p.empty() && A.read(p, d) && decodeDDS(d, img, 512)) {
-                    glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, img.w, img.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.rgba.data());
-                    glGenerateMipmap(GL_TEXTURE_2D);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-                } else LOGI("emissive missing: %s (%s)", mt.emissive.c_str(), mt.name.c_str());
-                texCache[ek] = t ? t : white; mt.etex = t;
+        if (!mt.emissive.empty()) {
+            // Например, у стрелок терминала um_arrows_2 — список кадров .anim вместо одного DDS.
+            const std::string anim = A.findTexture(mt.emissive).empty() ? A.findByBase(mt.emissive, ".anim") : std::string();
+            std::vector<uint8_t> data;
+            if (!anim.empty() && A.read(anim, data)) {
+                auto cfg = parseMat(data);
+                std::istringstream names(cfg["Frames"]);
+                std::string frame;
+                for (int i = 0; i < 32 && names >> frame; ++i) {
+                    if (GLuint id = loadTex2D(A, texCache, frame, 512, false, "emissive")) mt.emisFrames.push_back(id);
+                }
+                float speed = (float)atof(cfg["Speed"].c_str());
+                if (speed > 0 && speed <= 60) mt.emisCycles = speed;
+                LOGI("emissive anim: %s (%s), %zu frames", anim.c_str(), mt.name.c_str(), mt.emisFrames.size());
             }
+            mt.etex = mt.emisFrames.empty() ? loadTex2D(A, texCache, mt.emissive, 512, false, "emissive") : mt.emisFrames[0];
         }
         if (!mt.detail.empty()) mt.dtex = loadTex2D(A, texCache, mt.detail, 256, false);
         if (!mt.detailN.empty()) mt.dntex = loadTex2D(A, texCache, mt.detailN, 256, true);
@@ -1032,6 +1169,12 @@ float Level::loadStep(const Archives& A, int budgetMs) {
         }
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         if (ms > budgetMs) break;
+    }
+    if (ready() && texReported!=texDone) {
+        texReported=texDone;
+        LOGI("texture quality: %s diffuse=%d upscale=%s 2x=%d maxSource=%d extraKiB=%zu/%zu aniso=%.1fx requested=%d",
+            path.c_str(),diffuseCount,texUpscale?"on":"off",upscaleCount,diffuse2x::limit,
+            upscaleBytes/1024,diffuse2x::budget/1024,diffuseAniso,aniso);
     }
     return texQueue.empty() ? 1.f : (float)texDone / texQueue.size();
 }
@@ -1129,7 +1272,14 @@ void Level::bindMat(const Material& mt) {
     glBindTexture(GL_TEXTURE_2D, mt.tex);
     if (mt.ntex && normalMaps) { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, mt.ntex); glActiveTexture(GL_TEXTURE0); glUniform1f(uHasN, 1.f); }
     else glUniform1f(uHasN, 0.f);
-    if (mt.etex) { glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, mt.etex); glActiveTexture(GL_TEXTURE0); }
+    if (mt.etex) {
+        GLuint frame = mt.etex;
+        if (mt.emisFrames.size() > 1) {
+            const float cycles = matTime * mt.emisCycles;
+            frame = mt.emisFrames[(size_t)((cycles - floorf(cycles)) * mt.emisFrames.size()) % mt.emisFrames.size()];
+        }
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, frame); glActiveTexture(GL_TEXTURE0);
+    }
     glUniform4f(uEm, mt.emisMul[0], mt.emisMul[1], mt.emisMul[2], mt.etex ? 1.f : 0.f);
     glUniform4fv(uFres, 1, mt.fres);
     glUniform4fv(uBaseUV, 1, mt.baseUV);
@@ -1141,7 +1291,8 @@ void Level::bindMat(const Material& mt) {
         if (dd) { glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, mt.dtex); }
         if (dn) { glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_2D, mt.dntex); }
         glActiveTexture(GL_TEXTURE0);
-        glUniform4f(uDetK, dd ? 1.f : 0.f, dn ? 1.f : 0.f, mt.detNScale, 0);
+        bool ground = !mt.blend && !mt.decal && !mt.unlit && mt.alphaRef <= 0.f && !mt.etex;
+        glUniform4f(uDetK, dd ? 1.f : 0.f, dn ? 1.f : 0.f, mt.detNScale, ground ? 1.f : 0.f);
         glUniform4fv(uDetUV, 1, mt.detUV);
     }
     if (mt.envTex && envMaps) {
@@ -1163,6 +1314,35 @@ void Level::draw(const float* viewProj, const float* camPos, const float planes[
     glUniform1i(uEmT, 2);
     glUniform1i(uEnv, 3);
     glUniform1i(uDet, 4); glUniform1i(uDetN, 5);
+    glUniform1i(uWetEnv, 6);  // samplerCube не должен делить юнит с sampler2D, даже при выключенных лужах
+    const bool wetReflect = wetness > 0 && envMaps && !envDbg && reflectGain > 0;
+    if (wetReflect && wetEnvChecked != texDone) {
+        // Куб, используемый наибольшим числом треугольников базовой геометрии уровня.
+        // Отдельные предметы не должны задавать окружение для всей карты.
+        wetEnvChecked = texDone;
+        wetEnv = 0;
+        std::map<GLuint, size_t> weight;
+        size_t best = 0;
+        if (!models.empty()) for (const SubMesh& sm : models.front().subs) {
+            const Material& mt = mats[sm.mat];
+            if (!mt.envTex || mt.skip || mt.unlit || mt.decal) continue;
+            size_t score = (weight[mt.envTex] += sm.triCount);
+            if (score > best) { best = score; wetEnv = mt.envTex; }
+        }
+        LOGI("wet: level cube %u, %zu tris", wetEnv, best);
+    }
+    if (wetReflect && wetEnv) {
+        glActiveTexture(GL_TEXTURE6);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, wetEnv);
+    }
+    const bool cheap=lowCostWet && wetReflect;
+    if (cheap!=lowWetActive) {
+        lowWetActive=cheap;
+        LOGI("wet: low-cost %s, wetness %.2f, level cube %u",cheap?"on":"off",wetness,wetEnv);
+    }
+    glUniform1i(uLowWet,cheap ? 1:0);
+    glUniform4f(uWet, envDbg || (lowCostWet && !wetReflect) ? 0.f : wetness,
+        ripple, envMaps ? reflectGain : 0.f, wetReflect && wetEnv ? 1.f : 0.f);
     glUniform1f(uTime, matTime);
     glActiveTexture(GL_TEXTURE0);
     glDisable(GL_CULL_FACE);
@@ -1272,16 +1452,35 @@ static void shPlanesFromVP(const float* m, float pl[6][4]) {
 }
 
 void Level::updateSunShadow(const float* cam) {
-    const float R = 200.f, DEPTH = 350.f; const int N = 2048;
+    const float R = shadowMode == 1 ? 100.f : shadowMode == 3 ? 90.f : 200.f, DEPTH = 350.f;
+    const int N = shadowMode == 1 ? 1024 : 2048;
+    if (shadowFailed == shadowMode) { shOk = false; return; }
     if (!sunShadows || !areaSet) { shOk = false; return; }
     if (area.sun[0] + area.sun[1] + area.sun[2] < 0.05f || area.sunDir[2] < 0.05f) { shOk = false; return; }   // солнца нет или под горизонтом
     float dx = cam[0] - shCenter[0], dy = cam[1] - shCenter[1], dz = cam[2] - shCenter[2];
-    if (shOk && dx * dx + dy * dy + dz * dz < 50.f * 50.f) return;
+    // Keep a static map until the sun or frustum changes. Rate-limit updates
+    // for moving scene instances, independently of the refresh rate.
+    bool dynamic = shadowMode == 3;
+    float delta = matTime - shadowTime;
+    if (shadowBuilt == shadowMode && shOk && dx*dx+dy*dy+dz*dz < R*R*.0625f) {
+        float shift = 0.f;
+        for (int k = 0; k < 3; k++) shift += fabsf(shadowSun[k]-area.sunDir[k]);
+        if (shift < .01f && (!dynamic || !shadowDirty || (delta >= 0 && delta < 1.f/15))) return;
+    }
+    if (shadowMode != shadowBuilt) {
+        if (shTex) glDeleteTextures(1,&shTex);
+        if (shFbo) glDeleteFramebuffers(1,&shFbo);
+        shTex = shFbo = 0; shOk = false;
+        shadowBuilt = shadowMode;
+    }
     if (!shProg) {
         shProg = compileProgram(SHVS, SHFS);
-        if (!shProg) { sunShadows = false; return; }
+        if (!shProg) { shadowFailed = shadowMode; shOk = false; return; }
         shVP = glGetUniformLocation(shProg, "uVP"); shModel = glGetUniformLocation(shProg, "uModel"); shAlpha = glGetUniformLocation(shProg, "uAlpha");
         glUseProgram(shProg); glUniform1i(glGetUniformLocation(shProg, "uTex"), 0);
+    }
+    if (!shTex) {
+        GLint saved = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &saved);
         glGenTextures(1, &shTex); glBindTexture(GL_TEXTURE_2D, shTex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, N, N, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -1292,8 +1491,8 @@ void Level::updateSunShadow(const float* cam) {
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, shTex, 0);
         GLenum none = GL_NONE; glDrawBuffers(1, &none); glReadBuffer(GL_NONE);
         GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        if (st != GL_FRAMEBUFFER_COMPLETE) { LOGI("тень солнца: FBO не готов (%x)", st); sunShadows = false; return; }
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)saved);
+        if (st != GL_FRAMEBUFFER_COMPLETE) { LOGI("тень солнца: FBO не готов (%x)", st); shadowFailed = shadowMode; shOk = false; return; }
     }
     // центр — с шагом в тексель (меньше дрожания краёв), камера тени смотрит от солнца
     float texel = 2 * R / N;
@@ -1328,7 +1527,7 @@ void Level::updateSunShadow(const float* cam) {
         int cur = -1;
         for (const Batch& b : batches) {
             const Material& mt = mats[b.mat];
-            if (mt.blend || mt.skip || mt.unlit || b.small == 2) continue;   // стекло, свечение и физ. предметы тени не дают
+            if (mt.blend || mt.skip || mt.unlit || (b.small == 2 && !dynamic)) continue;
             if (!boxVisible(pl, b.bmin, b.bmax)) continue;
             if (b.mat != cur) { cur = b.mat; glBindTexture(GL_TEXTURE_2D, mt.tex); glUniform1f(shAlpha, mt.alphaRef); }
             glDrawElements(GL_TRIANGLES, (GLsizei)b.count, GL_UNSIGNED_INT, (void*)(uintptr_t)(b.iStart * 4ull));
@@ -1337,7 +1536,7 @@ void Level::updateSunShadow(const float* cam) {
     }
     for (size_t ii = 0; ii < inst.size(); ii++) {
         const Instance& in = inst[ii];
-        if (in.hidden || in.merged || in.dyn) continue;
+        if (in.hidden || in.merged || (in.dyn && !dynamic)) continue;
         if (ii > 0 && !sphereVisible(pl, in.c, in.r)) continue;
         const Model& md = models[in.model];
         glUniformMatrix4fv(shModel, 1, GL_FALSE, in.m);
@@ -1357,6 +1556,8 @@ void Level::updateSunShadow(const float* cam) {
     glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
     glViewport(vp[0], vp[1], vp[2], vp[3]);
     memcpy(shCenter, cam, 12);
+    memcpy(shadowSun, area.sunDir, 12);
+    shadowDirty = false; shadowTime = matTime;
     if (!shOk) LOGI("тень солнца: карта %d, радиус %.0f м, %d вызовов", N, R, nd);
     shOk = true;
 }

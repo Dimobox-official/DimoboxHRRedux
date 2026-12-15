@@ -3,6 +3,7 @@
 // Данные файла: base + offset + 4; если packedSize != 0 — zlib.
 #include "archive.h"
 #include <algorithm>
+#include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -41,20 +42,41 @@ int Archives::open(const std::string& dir) {
         uint32_t cnt = 0;
         if (!preadAll(fd, &cnt, 4, 0)) { close(fd); continue; }
         // читаем каталог целиком: он маленький по сравнению с архивом
-        std::vector<uint8_t> hdr;
         uint64_t pos = 4;
         int fi = (int)fds.size();
         std::vector<uint8_t> buf(1 << 16);
+        // Stream the catalogue in blocks instead of three system calls per file.
+        // Validate it before adding entries that would refer to a closed fd.
+        struct Record { uint32_t us, cs; uint64_t off, ft; };
+        static_assert(sizeof(Record)==24, "archive header layout");
+        std::vector<std::pair<std::string, Record>> entries;
+        size_t used=0, end=0;
+        auto take = [&](void* dst,size_t len) {
+            while (len) {
+                if (used==end) {
+                    ssize_t got = pread64(fd,buf.data(),buf.size(),(off64_t)pos);
+                    if (got<=0) return false;
+                    used=0; end=(size_t)got;
+                }
+                size_t k = std::min(len,end-used);
+                memcpy(dst,buf.data()+used,k);
+                dst=(uint8_t*)dst+k; pos+=k; used+=k; len-=k;
+            }
+            return true;
+        };
         bool ok = true;
         for (uint32_t i = 0; i < cnt && ok; i++) {
             uint32_t l;
-            if (!preadAll(fd, &l, 4, pos) || l > 4096) { ok = false; break; }
+            if (!take(&l,4) || l > 4096) { ok = false; break; }
             std::string name(l, '\0');
-            preadAll(fd, &name[0], l, pos + 4);
-            struct { uint32_t us, cs; uint64_t off, ft; } __attribute__((packed)) rec;
-            if (!preadAll(fd, &rec, 24, pos + 4 + l)) { ok = false; break; }
-            pos += 4 + l + 24;
-            name = lower(name);
+            Record rec;
+            if (!take(&name[0],l) || !take(&rec,24)) { ok=false; break; }
+            entries.emplace_back(lower(std::move(name)), rec);
+        }
+        if (!ok) { close(fd); continue; }
+        for (const auto& entry : entries) {
+            const auto& name=entry.first;
+            const auto& rec=entry.second;
             if (!idx.count(name)) {
                 idx[name] = Entry{fi, rec.us, rec.cs, rec.off};
                 size_t sl = name.find_last_of('/');
@@ -68,7 +90,6 @@ int Archives::open(const std::string& dir) {
                 }
             }
         }
-        if (!ok) { close(fd); continue; }
         fds.push_back(fd);
         bases.push_back(pos);
         LOGI("archive %s: %u files", n.c_str(), cnt);

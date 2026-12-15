@@ -32,7 +32,8 @@ struct Ent {
     std::vector<std::string> ctrl;
     std::vector<float> T, P, Q;   // время (с), позиции (3), кватернионы (w,x,y,z)
     float t = -1, dir = 1;        // текущее время пути (<0 — стоит)
-    bool oneShot = true, usePos = false, loop = false;
+    bool oneShot = true, usePos = false, loop = false, startEvents = false;
+    std::string outro;           // OutroObject при завершении уровня без NextLevel
     float prog = 0, goal = -1;    // где путь стоит (с) и цель GoTo (<0 — нет)
     std::vector<int> ctrlIds;
     // blocker: коробка в локальных координатах; trigger: многоугольник Verts (XY) высотой Height

@@ -1,4 +1,4 @@
-// HR Redux — PC-порт: окно Win32, контекст WGL (OpenGL ES 3.2 / GL 4.3), звук WASAPI, ввод с клавиатуры и мыши,
+// HR Redux — PC-порт: окно Win32, контекст WGL (OpenGL ES 3.2 / GL 4.3 / GL 3.3), звук WASAPI, ввод с клавиатуры и мыши,
 // файлы и журнал. Движок тот же, что на Android: здесь — замена NDK (android_native_app_glue, EGL, AAudio, AAsset). Автор: dimobox
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -53,12 +53,18 @@ extern "C" void Java_com_dimobox_hrmobile_MainActivity_nativeMouse(JNIEnv*, jcla
 // ---------------- журнал ----------------
 static std::mutex gLogMu;
 static FILE* gLog = nullptr;
+static FILE* runLog = nullptr;
+static ULONGLONG runStart = 0;
 extern "C" int __android_log_print(int, const char*, const char* fmt, ...) {
     char buf[4096];
     va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
     std::lock_guard<std::mutex> l(gLogMu);
     fputs(buf, stdout); fputc('\n', stdout); fflush(stdout);
     if (gLog) { fputs(buf, gLog); fputc('\n', gLog); fflush(gLog); }
+    if (runLog) {
+        fprintf(runLog,"[%9llu ms] %s\n",(unsigned long long)(GetTickCount64()-runStart),buf);
+        fflush(runLog);
+    }
     return 0;
 }
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "HRPC", __VA_ARGS__)
@@ -179,7 +185,7 @@ static void keepCursor() {
 }
 
 static void applyCapture() {
-    bool on = gWantCapture && gFocus && !gMinimized;
+    bool on = gWantCapture && gFocus && !gMinimized && !getenv("HR_SMOKE");
     if (on == gCaptured) return;
     gCaptured = on;
     if (on) {
@@ -563,7 +569,8 @@ typedef HGLRC (WINAPI* PFNWGLCREATECONTEXTATTRIBSARBPROC)(HDC, HGLRC, const int*
 typedef BOOL (WINAPI* PFNWGLSWAPINTERVALEXTPROC)(int);
 static HDC gDC = nullptr;
 static HGLRC gRC = nullptr;
-static bool gGlLoaded = false;
+static bool gGLSL330 = false;
+bool pcGLSL330() { return gGLSL330; }
 static HMODULE gGL32 = nullptr;
 static void* glGet(const char* n) {
     void* p = (void*)wglGetProcAddress(n);
@@ -583,36 +590,113 @@ EGLSurface eglCreateWindowSurface(EGLDisplay, EGLConfig, EGLNativeWindowType w, 
     if (!set) { if (!SetPixelFormat(gDC, pf, &pfd)) { LOGI("SetPixelFormat: ошибка %lu", GetLastError()); return EGL_NO_SURFACE; } set = true; }
     return (EGLSurface)gDC;
 }
+void platformMessage(const char*, const char*);
+static void failGL(const char* detail) {
+    LOGI("OpenGL: %s", detail);
+    if (!getenv("HR_SMOKE")) platformMessage("Dimobox · OpenGL", detail);
+    gApp.destroyRequested = 1;   // initGL возвращает false, цикл не должен рисовать без контекста
+}
+
+// В core glGetString(GL_EXTENSIONS) запрещён. Старый код материалов и моделей
+// ждёт строку расширений. Собираем её один раз на контекст из glGetStringi.
+static PFNGLGETSTRINGPROC driverString = nullptr;
+static std::string extensions;
+static const GLubyte* GL_APIENTRY coreString(GLenum token) {
+    if (token == GL_EXTENSIONS) return (const GLubyte*)extensions.c_str();
+    return driverString(token);
+}
+static bool initDispatch(bool desktop) {
+    pcLoadGL(glGet);
+    // Проверяем только вызовы движка. В сгенерированной таблице есть также
+    // функции новых версий ES, для которых в GL 3.3 нет эквивалента.
+#define NEED_GL(fn) if (!(fn)) { LOGI("OpenGL: отсутствует %s", #fn); return false; }
+    NEED_GL(glActiveTexture) NEED_GL(glAttachShader) NEED_GL(glBindBuffer) NEED_GL(glBindBufferBase)
+    NEED_GL(glBindFramebuffer) NEED_GL(glBindRenderbuffer) NEED_GL(glBindTexture) NEED_GL(glBindVertexArray)
+    NEED_GL(glBlendEquationSeparate) NEED_GL(glBlendFunc) NEED_GL(glBlendFuncSeparate) NEED_GL(glBlitFramebuffer)
+    NEED_GL(glBufferData) NEED_GL(glBufferSubData) NEED_GL(glCheckFramebufferStatus) NEED_GL(glClear)
+    NEED_GL(glClearColor) NEED_GL(glClearStencil) NEED_GL(glColorMask) NEED_GL(glCompileShader)
+    NEED_GL(glCreateProgram) NEED_GL(glCreateShader) NEED_GL(glDeleteBuffers) NEED_GL(glDeleteFramebuffers)
+    NEED_GL(glDeleteProgram) NEED_GL(glDeleteRenderbuffers) NEED_GL(glDeleteTextures) NEED_GL(glDeleteVertexArrays)
+    NEED_GL(glDepthFunc) NEED_GL(glDepthMask) NEED_GL(glDisable) NEED_GL(glDrawArrays)
+    NEED_GL(glDrawBuffers) NEED_GL(glDrawElements) NEED_GL(glDrawElementsBaseVertex) NEED_GL(glEnable)
+    NEED_GL(glEnableVertexAttribArray) NEED_GL(glFramebufferRenderbuffer) NEED_GL(glFramebufferTexture2D) NEED_GL(glGenBuffers)
+    NEED_GL(glGenerateMipmap) NEED_GL(glGenFramebuffers) NEED_GL(glGenRenderbuffers) NEED_GL(glGenTextures)
+    NEED_GL(glGenVertexArrays) NEED_GL(glGetError) NEED_GL(glGetIntegerv) NEED_GL(glGetProgramInfoLog)
+    NEED_GL(glGetProgramiv) NEED_GL(glGetShaderInfoLog) NEED_GL(glGetShaderiv) NEED_GL(glGetString)
+    NEED_GL(glGetUniformBlockIndex) NEED_GL(glGetUniformLocation) NEED_GL(glIsEnabled) NEED_GL(glLinkProgram)
+    NEED_GL(glPixelStorei) NEED_GL(glPolygonOffset) NEED_GL(glReadBuffer) NEED_GL(glReadPixels)
+    NEED_GL(glRenderbufferStorage) NEED_GL(glScissor) NEED_GL(glShaderSource) NEED_GL(glStencilFunc)
+    NEED_GL(glStencilMask) NEED_GL(glStencilOp) NEED_GL(glTexImage2D) NEED_GL(glTexParameterf)
+    NEED_GL(glTexParameteri) NEED_GL(glTexSubImage2D) NEED_GL(glUniform1f) NEED_GL(glUniform1i)
+    NEED_GL(glUniform2f) NEED_GL(glUniform3f) NEED_GL(glUniform3fv) NEED_GL(glUniform4f)
+    NEED_GL(glUniform4fv) NEED_GL(glUniformBlockBinding) NEED_GL(glUniformMatrix3fv) NEED_GL(glUniformMatrix4fv)
+    NEED_GL(glUseProgram) NEED_GL(glVertexAttribIPointer) NEED_GL(glVertexAttribPointer) NEED_GL(glViewport)
+    NEED_GL(glGetStringi)
+#undef NEED_GL
+    GLint major = 0, minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major); glGetIntegerv(GL_MINOR_VERSION, &minor);
+    LOGI("OpenGL: %s / %s / GLSL %s", glGetString(GL_RENDERER), glGetString(GL_VERSION), glGetString(GL_SHADING_LANGUAGE_VERSION));
+    if (major < 3 || (major == 3 && minor < (desktop ? 3 : 2))) return false;
+    if (desktop) {
+        extensions.clear();
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n; ++i) {
+            const GLubyte* name = glGetStringi(GL_EXTENSIONS, (GLuint)i);
+            if (name) { extensions += (const char*)name; extensions += ' '; }
+        }
+        driverString = glGetString;
+        glGetString = coreString;
+    }
+    return true;
+}
+
 EGLContext eglCreateContext(EGLDisplay, EGLConfig, EGLContext, const EGLint*) {
     if (!gGL32) gGL32 = LoadLibraryA("opengl32.dll");
-    HGLRC tmp = wglCreateContext(gDC);
-    if (!tmp || !wglMakeCurrent(gDC, tmp)) { LOGI("wglCreateContext: ошибка %lu", GetLastError()); return EGL_NO_CONTEXT; }
-    auto create = (PFNWGLCREATECONTEXTATTRIBSARBPROC)wglGetProcAddress("wglCreateContextAttribsARB");
-    HGLRC rc = nullptr;
-    const char* kind = "";
-    if (create) {
-        // 1) настоящий OpenGL ES 3.2 (WGL_EXT_create_context_es2_profile: NVIDIA, AMD, Intel)
-        const int es[] = {0x2091, 3, 0x2092, 2, 0x9126, 0x4, 0};
-        rc = create(gDC, nullptr, es); kind = "ES 3.2";
-        if (!rc) { const int es0[] = {0x2091, 3, 0x2092, 0, 0x9126, 0x4, 0}; rc = create(gDC, nullptr, es0); kind = "ES 3.0"; }
-        // 2) GL 4.3 core: шейдеры #version 300 es (ARB_ES3_compatibility)
-        if (!rc) { const int core[] = {0x2091, 4, 0x2092, 3, 0x9126, 0x1, 0}; rc = create(gDC, nullptr, core); kind = "GL 4.3 core"; }
+    HGLRC tmp = gDC ? wglCreateContext(gDC) : nullptr;
+    if (!tmp || !wglMakeCurrent(gDC, tmp)) {
+        LOGI("wglCreateContext: ошибка %lu", GetLastError());
+        if (tmp) wglDeleteContext(tmp);
+        failGL("Не удалось запустить OpenGL. Проверьте драйвер видеокарты и журнал hrpc.log.");
+        return EGL_NO_CONTEXT;
+    }
+    auto create = (PFNWGLCREATECONTEXTATTRIBSARBPROC)glGet("wglCreateContextAttribsARB");
+    auto version = (PFNGLGETSTRINGPROC)glGet("glGetString");
+    if (version) LOGI("WGL: %s / %s", version(GL_RENDERER), version(GL_VERSION));
+    const char* force = getenv("HR_GL33");
+    bool only33 = force && !strcmp(force, "1");
+    struct Profile { int major, minor, mask; const char* name; };
+    const Profile options[] = {{3,2,4,"ES 3.2"}, {4,3,1,"GL 4.3 core"}, {3,3,1,"GL 3.3 core"}};
+    // Код использует glDrawElementsBaseVertex. В ES 3.0 эта функция не входит.
+    if (create) for (const auto& opt : options) {
+        bool gl33 = opt.major == 3 && opt.minor == 3;
+        if (only33 && !gl33) continue;
+        const int attrs[] = {0x2091,opt.major,0x2092,opt.minor,0x9126,opt.mask,0};
+        HGLRC rc = create(gDC, nullptr, attrs);
+        if (!rc) { LOGI("WGL: %s недоступен (%lu)", opt.name, GetLastError()); continue; }
+        if (wglMakeCurrent(gDC, rc) && initDispatch(opt.mask == 1)) {
+            gRC = rc;
+            gGLSL330 = gl33;
+            LOGI("контекст: %s, шейдеры %s%s", opt.name, gl33 ? "GLSL 330 core" : "GLSL 300 es", only33 ? " (HR_GL33)" : "");
+            break;
+        }
+        LOGI("WGL: %s не прошёл проверку", opt.name);
+        wglMakeCurrent(gDC, tmp);
+        wglDeleteContext(rc);
     }
     wglMakeCurrent(nullptr, nullptr);
-    if (!rc) { LOGI("нет контекста OpenGL ES 3 / GL 4.3"); wglDeleteContext(tmp); return EGL_NO_CONTEXT; }
     wglDeleteContext(tmp);
-    gRC = rc;
-    LOGI("контекст: %s", kind);
-    return (EGLContext)rc;
+    if (!gRC) failGL("Нужна поддержка OpenGL 3.3 Core или OpenGL ES 3.2. Установите драйвер производителя видеокарты. Подробности в hrpc.log.");
+    return (EGLContext)gRC;
 }
 EGLBoolean eglMakeCurrent(EGLDisplay, EGLSurface s, EGLSurface, EGLContext c) {
     if (!c) { wglMakeCurrent(nullptr, nullptr); return EGL_TRUE; }
-    if (!wglMakeCurrent((HDC)s, (HGLRC)c)) return EGL_FALSE;
-    if (!gGlLoaded) {
-        pcLoadGL(glGet); gGlLoaded = true;
-        auto si = (PFNWGLSWAPINTERVALEXTPROC)wglGetProcAddress("wglSwapIntervalEXT");
-        if (si) si(getenv("HR_NOVSYNC") ? 0 : 1);
+    if (!wglMakeCurrent((HDC)s, (HGLRC)c)) {
+        failGL("Не удалось активировать контекст OpenGL. Проверьте драйвер видеокарты.");
+        return EGL_FALSE;
     }
+    auto si = (PFNWGLSWAPINTERVALEXTPROC)glGet("wglSwapIntervalEXT");
+    if (si) si(getenv("HR_NOVSYNC") ? 0 : 1);
     return EGL_TRUE;
 }
 EGLBoolean eglQuerySurface(EGLDisplay, EGLSurface, EGLint what, EGLint* v) {
@@ -625,10 +709,11 @@ HGLRC pcRC() { return gRC; }
 void pcClientSize(int& w, int& h) { RECT r; GetClientRect(gWnd, &r); w = r.right - r.left; h = r.bottom - r.top; }
 void pcSwap() { if (!gShotName.empty()) { saveShot(gShotName); gShotName.clear(); } SwapBuffers(gDC); }
 void pcSetVsync(int on) {
-    typedef BOOL (WINAPI* SI)(int); auto si = (SI)wglGetProcAddress("wglSwapIntervalEXT");
-    if (si) si(on);
+    typedef BOOL (WINAPI* SI)(int); auto si = (SI)glGet("wglSwapIntervalEXT");
+    LOGI("VSync: requested=%d applied=%s",on,si && si(on) ? "yes" : "no");
 }
 EGLBoolean eglSwapBuffers(EGLDisplay, EGLSurface s) {
+    if (getenv("HR_SMOKE") && gApp.destroyRequested) gShotName = "smoke";
     if (!gShotName.empty()) { saveShot(gShotName); gShotName.clear(); }
     SwapBuffers((HDC)s);
     return EGL_TRUE;
@@ -779,6 +864,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     gSaveDir = gExeDir + "\\save";
     _mkdir(gSaveDir.c_str());
     gLog = fopen((gExeDir + "\\hrpc.log").c_str(), "w");
+    SYSTEMTIME now{}; GetLocalTime(&now);
+    char logName[112];
+    snprintf(logName,sizeof logName,"\\run_%04d%02d%02d_%02d%02d%02d_%lu.log",
+        now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,GetCurrentProcessId());
+    runStart = GetTickCount64();
+    runLog = fopen((gSaveDir + logName).c_str(),"wb");
     LOGI("HR Redux PC: данные %s, assets %s", gDataDir.c_str(), gAssetDir.c_str());
     if (gDataDir.empty()) {
         MessageBoxW(nullptr, L"Не найдены файлы игры (pc_arch_*.bin).\nПоложите папку с DimoboxHRRedux.exe внутрь папки Hard Reset Redux или запустите с ключом -data <папка игры>.",
@@ -798,8 +889,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     gWnd = CreateWindowExW(0, wc.lpszClassName, L"Dimobox HR Redux", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                            r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     gFullscreen = false;
-    if (!windowed) setFullscreen(true);
-    ShowWindow(gWnd, SW_SHOW);
+    if (!windowed && !getenv("HR_SMOKE")) setFullscreen(true);
+    if (!getenv("HR_SMOKE")) ShowWindow(gWnd, SW_SHOW);
     UpdateWindow(gWnd);
     RAWINPUTDEVICE rid[3] = {{0x01, 0x02, 0, gWnd},    // мышь: сырые смещения для обзора
                              {0x01, 0x05, 0, gWnd},    // геймпады HID (DualShock 4 / DualSense)
@@ -817,6 +908,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     android_main(&gApp);
     ClipCursor(nullptr);
     DestroyWindow(gWnd);
+    if (runLog) fclose(runLog);
     if (gLog) fclose(gLog);
     timeEndPeriod(1);
     return 0;
