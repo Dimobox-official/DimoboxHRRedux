@@ -1,9 +1,5 @@
 #include <sys/system_properties.h>
-// HR Redux Mobile — этап 1: просмотр уровней Hard Reset Redux из оригинальных файлов игры. Автор: dimobox
-// Игровые файлы (pc_arch_*.bin) копируются из своей копии игры в
-//   /sdcard/Android/data/com.dimobox.hrmobile/files/
-// Управление: левая половина экрана — джойстик движения, правая — обзор пальцем.
-// Кнопки: слева вверху — следующий уровень; справа — прыжок, ходьба/полёт; справа вверху — бег.
+// Dimobox HR Redux. Android reads the selected folder through read-only file descriptors.
 #include <new>
 #include <android_native_app_glue.h>
 #include <android/log.h>
@@ -176,6 +172,10 @@ struct App {
     // экран загрузки: интро уровня + полоса; loadPending — уровень начнёт грузиться, когда появится первый кадр ролика
     LoadScreen load; bool loadPending = false; int loadStage = 0, loadSub = 0;   // loadStage — этап startLevelStep (по кадру на этап, ролик не стоит)
     int introIdx = -1;   // интро при запуске (data/cs/intro.lst), -1 — нет
+#ifndef HR_PC
+    int startupError=1;
+    bool firstFrame=true;
+#endif
     Screens screens;                    // экраны кнопок и мониторов дверей (animatix)
     World world;                        // объекты уровня с именами и событиями (кнопки, ворота, триггеры, точки появления)
     int useEnt = -1;                    // кнопка рядом — значок «использовать»
@@ -204,6 +204,7 @@ struct App {
     float vibCd = 0;
     // свечение ярких мест (bloom, как HDR оригинала): сцена в текстуру, яркое — в 1/4, размытие, сложение
     GLuint fbTex = 0, blFbo[2] = {0, 0}, blTex[2] = {0, 0}, blProg[3] = {0, 0, 0}, blVao = 0; int blW = 0, blH = 0;
+    GLint balanceLoc=-1, toneLoc=-1, opticsLoc=-1, edgeLoc=-1;
     GLuint fbo = 0, fbRb[2] = {0, 0}; int fbW = 0, fbH = 0; bool menuOk = false, inMenu = true;   // главное меню при запуске
     std::vector<SpawnInfo> spawns;
     std::vector<PickupInfo> pickups, drops;
@@ -1591,7 +1592,50 @@ void platformMessage(const char* title, const char* text);   // platform_win.cpp
 #endif
 static void startLevel(App& a) { int s = 0, sub = 0; while (!startLevelStep(a, s, sub)) {} }
 
+#ifndef HR_PC
+// The provider can return content:// URIs that have no usable file-system path.
+// Android's picker supplies seekable descriptors for the native catalogue and video readers.
+static int selectedArchives(App& a) {
+    ANativeActivity* activity=a.app->activity;
+    JavaVM* vm=activity->vm;
+    JNIEnv* env=nullptr;
+    if (vm->AttachCurrentThread(&env,nullptr)!=JNI_OK) return 0;
+    jclass cls=env->GetObjectClass(activity->clazz);
+    auto videos=env->GetMethodID(cls,"showMovies","()Z");
+    if (videos && !env->CallBooleanMethod(activity->clazz,videos)) a.introIdx=-2;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    auto open=env->GetMethodID(cls,"takeArchives","()[I");
+    auto array=open ? (jintArray)env->CallObjectMethod(activity->clazz,open) : nullptr;
+    if (env->ExceptionCheck()) { env->ExceptionClear(); array=nullptr; }
+    std::vector<int> descriptors;
+    if (array) {
+        descriptors.resize(env->GetArrayLength(array));
+        if (!descriptors.empty()) env->GetIntArrayRegion(array,0,(jsize)descriptors.size(),descriptors.data());
+        env->DeleteLocalRef(array);
+    }
+    env->DeleteLocalRef(cls);
+    vm->DetachCurrentThread();
+    return a.A.openFds(std::move(descriptors));
+}
+
+static void reportStartup(App& a,int result) {
+    LOGI("android startup: result=%d archives=%d levels=%zu menu=%d",result,(int)a.archivesOk,a.levels.size(),(int)a.menuOk);
+    ANativeActivity* activity=a.app->activity;
+    JNIEnv* env=nullptr;
+    if (activity->vm->AttachCurrentThread(&env,nullptr)!=JNI_OK) { ANativeActivity_finish(activity); return; }
+    jclass cls=env->GetObjectClass(activity->clazz);
+    auto method=env->GetMethodID(cls,"startupResult","(I)V");
+    if (method) env->CallVoidMethod(activity->clazz,method,(jint)result);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); ANativeActivity_finish(activity); }
+    env->DeleteLocalRef(cls);
+    activity->vm->DetachCurrentThread();
+}
+#endif
+
 static bool initGL(App& a) {
+#ifndef HR_PC
+    a.startupError=1;
+#endif
     a.dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(a.dpy, nullptr, nullptr);
     const EGLint attr[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
@@ -1601,7 +1645,7 @@ static bool initGL(App& a) {
     a.surf = eglCreateWindowSurface(a.dpy, cfg, a.app->window, nullptr);
     const EGLint ca[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
     a.ctx = eglCreateContext(a.dpy, cfg, EGL_NO_CONTEXT, ca);
-    if (a.ctx == EGL_NO_CONTEXT || !eglMakeCurrent(a.dpy, a.surf, a.surf, a.ctx)) return false;
+    if (a.surf == EGL_NO_SURFACE || a.ctx == EGL_NO_CONTEXT || !eglMakeCurrent(a.dpy, a.surf, a.surf, a.ctx)) return false;
     eglQuerySurface(a.dpy, a.surf, EGL_WIDTH, &a.W); eglQuerySurface(a.dpy, a.surf, EGL_HEIGHT, &a.H);
     LOGI("GL: %s / %s, %dx%d", glGetString(GL_RENDERER), glGetString(GL_VERSION), a.W, a.H);
 
@@ -1616,8 +1660,9 @@ static bool initGL(App& a) {
     glBindVertexArray(0);
 
     if (!a.archivesOk) {
+#ifdef HR_PC
         std::string dir = a.app->activity->externalDataPath ? a.app->activity->externalDataPath : "";
-        // папку игры выбирает MainActivity (своя папка, если Android/data недоступна) и пишет её в gamedir.txt
+        // Desktop wrappers can supply a data folder in the local config directory.
         if (a.app->activity->internalDataPath) {
             if (FILE* f = fopen((std::string(a.app->activity->internalDataPath) + "/gamedir.txt").c_str(), "rb")) {
                 char buf[1024]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f);
@@ -1626,6 +1671,12 @@ static bool initGL(App& a) {
             }
         }
         int n2 = a.A.open(dir);
+#else
+        const char* dirLabel="selected folder";
+        const int n2=selectedArchives(a);
+        const std::string dir=dirLabel;
+        if (n2<=0 || !a.A.count()) { a.startupError=2; return false; }
+#endif
         a.archivesOk = n2 > 0;
         LOGI("data dir %s: %d archives, %zu files", dir.c_str(), n2, a.A.count());
         for (auto& p : a.A.list("data/levels/", ".rhm")) {
@@ -1633,6 +1684,9 @@ static bool initGL(App& a) {
             if (std::count(p.begin(), p.end(), '/') == 3 && a.A.has(p.substr(0, p.size() - 4) + ".metabin")) a.levels.push_back(p);
         }
         for (auto& l : a.levels) LOGI("level: %s", l.c_str());
+#ifndef HR_PC
+        if (a.levels.empty()) { a.startupError=3; return false; }
+#endif
     }
     if (!a.scriptsOk) a.scriptsOk = a.S.init();
     if (!a.mixerOk && !getenv("HR_SMOKE")) a.mixerOk = a.mixer.start();
@@ -1645,6 +1699,9 @@ static bool initGL(App& a) {
         if (a.app->activity->internalDataPath) a.menu.cfgPath = std::string(a.app->activity->internalDataPath) + "/menu.cfg";
     }
     if (a.archivesOk && !a.menuOk) a.menuOk = a.menu.init(a.A, a.mixerOk ? &a.mixer : nullptr, &a.hud, a.levels);
+#ifndef HR_PC
+    if (!a.menuOk || !a.gameOk) { a.startupError=4; return false; }
+#endif
     detectDeviceProfile(a);
     if (a.menuOk && !a.world.storyCall) a.world.storyCall = [&a](const Ent& E) {
         if (E.storyText.empty() && E.storyTitle.empty() && E.storyDesc.empty() && E.storyVoice.empty()) return;
@@ -1721,7 +1778,7 @@ static void termGL(App& a) {
     a.releaseDepthTargets();
     for (GLuint& p:a.depthProg) { if (p) glDeleteProgram(p); p=0; }
     if (a.depthVao) glDeleteVertexArrays(1,&a.depthVao);
-    a.depthVao=0; a.depthFxBlocked=false;
+    a.depthVao=0; a.depthFxBlocked=false; a.fboFail=false;
     if (a.fbTex) glDeleteTextures(1, &a.fbTex);
     for (int i = 0; i < 2; i++) { if (a.blTex[i]) glDeleteTextures(1, &a.blTex[i]); if (a.blFbo[i]) glDeleteFramebuffers(1, &a.blFbo[i]); a.blTex[i] = a.blFbo[i] = 0; }
     for (GLuint& p : a.blProg) { if (p) glDeleteProgram(p); p = 0; }
@@ -2196,7 +2253,11 @@ static bool postBegin(App& a, float scale) {
                 glBindRenderbuffer(GL_RENDERBUFFER, a.fbRb[1]); glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, fw, fh);
                 glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, a.fbRb[1]);
             }
-            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { LOGI("fbo incomplete"); a.renderScale = 1.f; a.fboFail = true; }
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                LOGI("fbo incomplete, drawing to display"); a.renderScale = 1.f; a.fboFail = true;
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                glViewport(0,0,a.W,a.H);
+            }
             a.fbW = fw; a.fbH = fh;
             LOGI("render target %dx%d (%.2f)", fw, fh, a.renderScale);
         }
@@ -2207,6 +2268,39 @@ static bool postBegin(App& a, float scale) {
             return true;
         }
     return false;
+}
+
+// The same controls drive the level and the 3D background behind the settings panel.
+static void setSceneLook(Level& scene, const LookSettings& k) {
+    scene.ambientGain=k.ambientGain; scene.sunGain=k.sunGain; scene.lightGain=k.lightGain;
+    scene.emissiveGain=k.emissiveGain; scene.specularGain=k.specularGain; scene.fogGain=k.fogGain;
+}
+
+static bool areaEffects(const Level* scene,const DebugFlags& fx) {
+    if (!scene || !scene->hasArea()) return false;
+    const AreaLight& z=scene->areaParams();
+    return fx.bloom || (fx.vignette && z.vignette) || (fx.grain && z.noise && z.noiseStr>0);
+}
+
+static bool gradeEnabled(const LookSettings& k) {
+    return k.temperature!=0 || k.tint!=0 || k.gamma!=1 || k.vibrance!=0 || k.shadows!=0 || k.highlights!=0;
+}
+
+static bool needsFinish(const DebugFlags& fx) {
+    const auto& k=fx.look;
+    return fx.fxaa || fx.contrast!=1 || fx.sharpness>0 || fx.drops>0 || fx.exposure!=1 || fx.saturation!=1 ||
+        (k.enabled && (gradeEnabled(k) || fx.vignetteAmount>0 || k.aberration>0 || k.distortion>0 || k.softGlow>0 || k.grainAmount>0));
+}
+
+static void uploadLook(const App& a,const LookSettings& k) {
+    // Keep neutral greys at a stable luminance when the white balance changes.
+    const float r=1+.22f*k.temperature+.08f*k.tint, g=1-.12f*k.tint, b=1-.22f*k.temperature+.08f*k.tint;
+    const float norm=1/(.2126f*r+.7152f*g+.0722f*b);
+    glUniform4f(a.balanceLoc,r*norm,g*norm,b*norm,1/k.gamma);
+    glUniform4f(a.toneLoc,k.vibrance,k.shadows,k.highlights,gradeEnabled(k)?1.f:0.f);
+    glUniform4f(a.opticsLoc,k.aberration,k.distortion,k.softGlow,k.grainAmount);
+    const float inner=.22f*k.vignetteRadius*k.vignetteRadius;
+    glUniform2f(a.edgeLoc,inner,inner+.025f+.92f*k.vignetteSoftness);
 }
 
 // свечение (ppglowsource/ppblur) + pptonemapping зоны на экран; zone == nullptr — без цветокоррекции
@@ -2228,6 +2322,24 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
                 R"(
                 uniform vec4 uStyle; // sharpen, exposure, saturation, lens drops
                 uniform vec3 uFinish; // FXAA, contrast delta, additional vignette
+                uniform vec4 uBalance; // RGB gains and inverse gamma
+                uniform vec4 uTone;    // vibrance, shadows, highlights, grade enabled
+                uniform vec4 uOptics;  // chromatic aberration, lens distortion, diffusion, grain
+                uniform vec2 uEdge;    // inner and outer vignette radii squared
+                vec3 applyGrade(vec3 c) {
+                    c=max(c*uBalance.rgb,vec3(0));
+                    float y=clamp(dot(c,vec3(.2126,.7152,.0722)),0.0,1.0);
+                    // Adjust dark and light midtones independently. Keep the end points fixed.
+                    float weight=mix(uTone.y,uTone.z,smoothstep(.22,.78,y));
+                    c*=1.0+.88*weight*(1.0-y);
+                    float l=dot(c,vec3(.2126,.7152,.0722));
+                    float peak=max(max(c.r,c.g),c.b);
+                    float chroma=(peak-min(min(c.r,c.g),c.b))/max(peak,.10);
+                    c+=uTone.x*(1.0-.85*chroma)*(c-vec3(l));
+                    c=max(c,vec3(0));
+                    if (uBalance.w!=1.0) c=pow(c,vec3(uBalance.w));
+                    return c;
+                }
                 float lumaFx(vec3 c) { return dot(c,vec3(.299,.587,.114)); }
                 vec3 fxaaEdge(vec2 uv,vec2 px,vec3 center,inout float sharp) {
                     // Gradient from the diagonal taps. Skip flat areas before the longer search.
@@ -2271,6 +2383,9 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
                 "  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { o = vec4(0.0, 0.0, 0.0, 1.0); return; } }"
                 R"(
                 vec2 px = 1.0 / vec2(textureSize(uT,0));
+                vec2 radial=vUV-.5;
+                float radius2=dot(radial,radial);
+                if (uOptics.y>0.0) uv-=radial*(.32*uOptics.y*radius2);
                 vec3 rain = vec3(0);
                 if (uStyle.w>0.0) {
                     vec2 p = uv * vec2(px.y/px.x, 1.0);
@@ -2285,11 +2400,26 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
                         + texture(uT,uv+vec2(0,px.y)).rgb + texture(uT,uv-vec2(0,px.y)).rgb)*.25;
                     c = max(c+clamp(c-blur,-.085,.085)*sharp,0.0);
                 }
+                if (uOptics.x>0.0) {
+                    vec2 fringe=radial*radius2*.016*uOptics.x;
+                    vec3 base=texture(uT,uv).rgb;
+                    c.r+=texture(uT,uv+fringe).r-base.r;
+                    c.b+=texture(uT,uv-fringe).b-base.b;
+                    c=max(c,vec3(0));
+                }
+                if (uOptics.z>0.0) {
+                    // Four bilinear taps in the existing pass, no extra render target.
+                    vec2 s=vec2(px.x/px.y,1.0)*(.001+.004*uOptics.z);
+                    vec2 a=s*vec2(.897,.442), b=s*vec2(-.442,.897);
+                    vec3 mist=.25*(texture(uT,uv+a).rgb+texture(uT,uv-a).rgb+
+                                   texture(uT,uv+b).rgb+texture(uT,uv-b).rgb);
+                    c+=mist*(1.0-clamp(c,0.,1.))*(.48*uOptics.z*smoothstep(.06,.68,lumaFx(mist)));
+                }
                 vec3 g = uK > 0.0 ? texture(uB, uv).rgb * uTint * uK : vec3(0.0);
                 )"
                 " c = max(c, 1.0 - (1.0 - c) * (1.0 - g));"
                 " if (uImg.w > 0.5) { c = clamp(pow(c * 2.0, vec3(uImg.x)) * pow(0.5, uImg.y), 0.0, 1.0);"
-                "  if (uVig.x > 0.0) { vec2 d = vUV - 0.5; float v = clamp(dot(d, d) * uVig.x + uVig.y, 0.0, 1.0); c *= v * v; }"
+                "  if (uVig.x != 0.0) { vec2 d = vUV - 0.5; float v = clamp(dot(d, d) * uVig.x + uVig.y, 0.0, 1.0); c *= v * v; }"
                 "  if (uVig.z > 0.0) { float n = fract(sin(dot(vUV, vec2(12.9898, 78.233)) * 7.0 + fract(uTime * 3.7) * 6.2832) * 43758.5453) - 0.5;"
                 "   c = max(c + n * uVig.z * (1.0 - dot(c, vec3(0.299, 0.587, 0.114)) * uVig.w), 0.0); }"
                 "  c = mix(uSatC * dot(c, vec3(0.299, 0.587, 0.114)), c, uImg.z); }"
@@ -2301,13 +2431,31 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
                     float h=1.0-y;
                     c*=1.0+uFinish.y*16.0*(y-.5)*y*h*h;
                 }
-                if (uFinish.z>0.0) {
-                    vec2 q=vUV-.5;
-                    c*=1.0-uFinish.z*smoothstep(.055,.54,dot(q,q));
+                if (uTone.w>0.0) c=applyGrade(c);
+                if (uFinish.z>0.0) c*=1.0-uFinish.z*smoothstep(uEdge.x,uEdge.y,radius2);
+                if (uOptics.w>0.0) {
+                    float seed=dot(gl_FragCoord.xy,vec2(.06711056,.00583715))+fract(floor(uTime*24.)*.618034);
+                    float noise=fract(52.982*fract(seed))-.5;
+                    float y=clamp(lumaFx(c),0.,1.);
+                    c+=noise*uOptics.w*(.018+.32*y*(1.-y));
                 }
                 )"
                 " o = vec4(c, 1.0); }";
             a.blProg[0] = compileProgram(VS, FB); a.blProg[1] = compileProgram(VS, FL); a.blProg[2] = compileProgram(VS, FC);
+            for (GLuint p:a.blProg) {
+                GLint ok=0;
+                if (p) glGetProgramiv(p,GL_LINK_STATUS,&ok);
+                if (!ok) {
+                    LOGI("post: shader unavailable, restoring direct rendering");
+                    a.fboFail=true; a.renderScale=1.f;
+                    glBindFramebuffer(GL_FRAMEBUFFER,0); glViewport(0,0,a.W,a.H);
+                    return;
+                }
+            }
+            a.balanceLoc=glGetUniformLocation(a.blProg[2],"uBalance");
+            a.toneLoc=glGetUniformLocation(a.blProg[2],"uTone");
+            a.opticsLoc=glGetUniformLocation(a.blProg[2],"uOptics");
+            a.edgeLoc=glGetUniformLocation(a.blProg[2],"uEdge");
             glGenVertexArrays(1, &a.blVao);
         }
         glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE);
@@ -2337,13 +2485,17 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
             AreaLight dflt; const AreaLight& Z = ar ? *zone : dflt;
             glUniform1f(glGetUniformLocation(a.blProg[2], "uK"), bloom ? Z.glowStr * 1.6f * fx.glow : 0.f);
             glUniform4f(glGetUniformLocation(a.blProg[2],"uStyle"),fx.sharpness,fx.exposure,fx.saturation,(stereo || a.inMenu) ? 0.f : fx.drops);
-            const bool finish=!stereo && !a.inMenu;
+            const bool finish=!stereo && (!a.inMenu || a.menu.previewLook());
+            const bool custom=finish && fx.look.enabled;
+            uploadLook(a,custom ? fx.look : LookSettings{});
             const GLint finishLoc=glGetUniformLocation(a.blProg[2],"uFinish");
-            glUniform3f(finishLoc,finish && fx.fxaa ? 1.f:0.f,finish ? fx.contrast-1.f:0.f,finish ? fx.vignetteAmount:0.f);
+            glUniform3f(finishLoc,finish && fx.fxaa ? 1.f:0.f,finish ? fx.contrast-1.f:0.f,custom ? fx.vignetteAmount:0.f);
             glUniform3fv(glGetUniformLocation(a.blProg[2], "uTint"), 1, Z.glowTint);
             glUniform4f(glGetUniformLocation(a.blProg[2], "uImg"), Z.contrast, Z.gamma, Z.saturation, ar ? 1.f : 0.f);
             glUniform3fv(glGetUniformLocation(a.blProg[2], "uSatC"), 1, Z.satColor);
-            float vs = Z.vigStart, ve = Z.vigEnd, vk = fabsf(vs - ve) > 1e-3f ? 1.f / (ve - vs) : 0.f;
+            // Both orders occur in area data. Centre stays clear, falloff is towards the corners.
+            float vs = std::max(Z.vigStart,Z.vigEnd), ve = std::min(Z.vigStart,Z.vigEnd);
+            float vk = vs-ve>1e-3f ? 1.f/(ve-vs) : 0.f;
             glUniform4f(glGetUniformLocation(a.blProg[2], "uVig"), Z.vignette && fx.vignette ? vk * 2.f : 0.f, Z.vignette ? -vs * vk : 0.f, Z.noise && fx.grain ? Z.noiseStr : 0.f, Z.noiseLum);
             glUniform1f(glGetUniformLocation(a.blProg[2], "uTime"), fmodf(a.time, 100.f));
 #ifdef HR_PC
@@ -2465,6 +2617,7 @@ static void frame(App& a) {
         if (vrOn) { gVr.scrSet = false; vrMenuFrame(a); }
         else {
             Level* mb = a.menu.bgLevel();
+            if (mb) setSceneLook(*mb,a.menu.previewLook() && a.menu.flags.look.enabled ? a.menu.flags.look : LookSettings{});
             a.menu.head = a.menu.flags.cardboard && !a.fboFail;
             if (a.menu.head) {   // поворот головы: гироскоп копится с прошлого кадра
                 a.menu.headYaw += gGyroYaw; a.menu.headPitch = std::max(-1.2f, std::min(1.2f, a.menu.headPitch + gGyroPitch));
@@ -2484,9 +2637,10 @@ static void frame(App& a) {
                 postEnd(a, grade ? &mb->areaParams() : nullptr, true);
                 eglSwapBuffers(a.dpy, a.surf);
             } else {
-                bool post = mb && mb->hasArea() && a.menu.flags.bloom && !a.fboFail && postBegin(a, 1.f);   // main_menu_area: свечение, виньетка, шум
-                if (mb) mb->postGrade = post;
-                if (post) a.menu.afterScene = [&a, mb]() { postEnd(a, &mb->areaParams(), false); };
+                const bool area=areaEffects(mb,a.menu.flags);
+                bool post = mb && (area || (a.menu.previewLook() && needsFinish(a.menu.flags))) && !a.fboFail && postBegin(a,1.f);
+                if (mb) mb->postGrade = post && area;
+                if (post) a.menu.afterScene = [&a, mb, area]() { postEnd(a, area ? &mb->areaParams() : nullptr, false); };
                 else a.menu.afterScene = nullptr;
                 a.menu.draw(a.W, a.H); eglSwapBuffers(a.dpy, a.surf);
             }
@@ -2734,11 +2888,13 @@ static void frame(App& a) {
             a.scaleClock = 0; a.scaleFrames = 0;
         }
     }
-    bool wantFbo = !a.fboFail && (a.renderScale < 0.99f || quality.bloom || a.cardboard || wantDepthFx(a) ||
-        quality.fxaa || quality.contrast!=1.f || quality.vignetteAmount>0.f ||
-        quality.sharpness>0 || quality.drops>0 || quality.exposure!=1 || quality.saturation!=1);
-    if (a.level) a.level->postGrade = wantFbo && a.menu.flags.bloom;
+    const bool areaFx=areaEffects(a.level.get(),quality);
+    bool wantFbo = !a.fboFail && (a.renderScale < 0.99f || quality.bloom || areaFx || a.cardboard || wantDepthFx(a) || needsFinish(quality));
     if (a.level && a.level->vertCount && wantFbo) scaled = postBegin(a, a.renderScale);
+    if (a.level) {
+        a.level->postGrade = scaled && areaFx;
+        setSceneLook(*a.level,quality.look.enabled ? quality.look : LookSettings{});
+    }
     float camBase[3]; memcpy(camBase, a.cam, 12);
     float viewF[3] = {fwd[0], fwd[1], fwd[2]};
     float lOff[3] = {0, 0, 0}, lYaw = 0, lPitch = 0, lRoll = 0;
@@ -3060,7 +3216,11 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
         int id = AMotionEvent_getPointerId(ev, pi);
         float x = AMotionEvent_getX(ev, pi), y = AMotionEvent_getY(ev, pi);
         if (a.introIdx >= 0) { a.load.tap(); return 1; }
-        if (a.inMenu && a.menuOk) { a.menu.tap(cbMenuX(a, x), y); return 1; }
+        if (a.inMenu && a.menuOk) {
+            // Только первый контакт выбирает строку. Второй палец не открывает другую страницу.
+            if (code == AMOTION_EVENT_ACTION_DOWN) a.menu.tap(cbMenuX(a, x), y, id, x);
+            return 1;
+        }
         if (a.load.active()) { a.load.tap(); return 1; }
         if (a.upgradeOpen) {
             int idx = terminalHit(a,cbMenuX(a,x),y);
@@ -3089,6 +3249,11 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
         else if (x < a.W * 0.45f && a.stick.id < 0) a.stick = Touch{id, x, y, x, y};
         else if (a.look.id < 0) a.look = Touch{id, x, y, x, y};
     } else if (code == AMOTION_EVENT_ACTION_MOVE) {
+        if (a.inMenu && a.menuOk) {
+            for (size_t i = 0; i < AMotionEvent_getPointerCount(ev); ++i)
+                a.menu.dragSlider(AMotionEvent_getPointerId(ev, i), AMotionEvent_getX(ev, i));
+            return 1;
+        }
         for (size_t i = 0; i < AMotionEvent_getPointerCount(ev); i++) {
             int id = AMotionEvent_getPointerId(ev, i);
             float x = AMotionEvent_getX(ev, i), y = AMotionEvent_getY(ev, i);
@@ -3102,6 +3267,11 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
         }
     } else if (code == AMOTION_EVENT_ACTION_UP || code == AMOTION_EVENT_ACTION_POINTER_UP || code == AMOTION_EVENT_ACTION_CANCEL) {
         int id = code == AMOTION_EVENT_ACTION_CANCEL ? -2 : AMotionEvent_getPointerId(ev, pi);
+        if (a.inMenu && a.menuOk) {
+            if (id >= 0) a.menu.dragSlider(id, AMotionEvent_getX(ev, pi));
+            a.menu.finishSlider(code == AMOTION_EVENT_ACTION_POINTER_UP ? id : -1);
+            return 1;
+        }
         if (id == a.stick.id || id == -2) a.stick.id = -1;
         if (id == a.look.id || id == -2) a.look.id = -1;
         if (id == a.fireId || id == -2) a.fireId = -1;
@@ -3112,7 +3282,18 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
 
 static void onCmd(android_app* app, int32_t cmd) {
     App& a = *(App*)app->userData;
-    if (cmd == APP_CMD_INIT_WINDOW && app->window) initGL(a);
+    if (cmd == APP_CMD_TERM_WINDOW || cmd == APP_CMD_PAUSE || cmd == APP_CMD_LOST_FOCUS)
+        a.menu.finishSlider();
+    if (cmd == APP_CMD_INIT_WINDOW && app->window) {
+        if (!initGL(a)) {
+#ifndef HR_PC
+            reportStartup(a,a.startupError);
+#else
+            ANativeActivity_finish(app->activity);
+#endif
+            termGL(a);
+        }
+    }
     else if (cmd == APP_CMD_TERM_WINDOW) termGL(a);
     else if (cmd == APP_CMD_PAUSE) { releaseControls(a); if (a.gameOk) a.game.stopSounds(); a.mixer.pause(true); }
     else if (cmd == APP_CMD_LOST_FOCUS) releaseControls(a);
@@ -3161,7 +3342,12 @@ void android_main(android_app* app) {
             timeout = 0;
         }
         if (app->destroyRequested) break;
-        if (a.surf != EGL_NO_SURFACE) frame(a);
+        if (a.surf != EGL_NO_SURFACE && a.ctx != EGL_NO_CONTEXT) {
+            frame(a);
+#ifndef HR_PC
+            if (a.firstFrame) { a.firstFrame=false; reportStartup(a,0); }
+#endif
+        }
     }
     termGL(a);
     a.mixer.stop();

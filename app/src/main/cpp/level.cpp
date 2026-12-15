@@ -46,6 +46,7 @@ uniform vec3 uAmb, uSun, uSun2, uSunDir, uImg, uSatC;   // uImg: контрас�
 uniform vec4 uFl0[4], uFl1[4], uFl2[4];
 uniform vec3 uOrigin;                             // сдвиг координат шейдера к миру (оружие рисуется от глаза)
 uniform float uLit;     // 0 — старое простое освещение (меню, уровни без зоны)
+uniform vec4 uGains;   // fallback ambient/sun, material emission and specular intensity
 uniform highp sampler2DShadow uSunSh;   // тень солнца (юнит 7), uSunVP — мир -> карта, uShOn — есть ли карта
 uniform highp mat4 uSunVP;
 uniform float uShOn;
@@ -80,7 +81,7 @@ vec3 hrLight(vec3 albedo, vec3 n, vec3 P) {
   P += uOrigin;   // dynamic lights and fallback lighting use world coordinates too
   if (uLit < 0.5) {
     vec3 L = normalize(vec3(0.35,0.25,0.9));
-    vec3 base = albedo * (0.30 + 0.35*(0.5 + 0.5*n.z) + 0.55*max(dot(n,L),0.0));
+    vec3 base = albedo * ((0.30 + 0.35*(0.5 + 0.5*n.z))*uGains.x + 0.55*max(dot(n,L),0.0)*uGains.y);
     vec3 dyn = vec3(0.0);
     for (int i = 0; i < 4; i++) {
       if (uFl0[i].w <= 0.0) continue;
@@ -129,8 +130,8 @@ vec3 hrLight(vec3 albedo, vec3 n, vec3 P) {
   // вплотную к стволу вспышка давала x1.6 и выжигала поверхность в ровный цвет без текстуры — мягкий предел
   acc += dacc / (1.0 + dacc * 0.8);
   vec3 sacc = vec3(0.0);
-  if (uHasN > 0.5) sacc = scol * hrSpec(n, sdir * inversesqrt(max(dot(sdir, sdir), 1e-8)));   // uniform — ветка общая на весь вызов
-  vec3 lit = mix(albedo * acc + sacc * gSpecK + gEnv * acc, albedo, gUnlit) + gEmis;
+  if (uHasN > 0.5 && uGains.w > 0.0) sacc = scol * hrSpec(n, sdir * inversesqrt(max(dot(sdir, sdir), 1e-8)));   // uniform — ветка общая на весь вызов
+  vec3 lit = mix(albedo * acc + sacc * (gSpecK * uGains.w) + gEnv * acc, albedo, gUnlit) + gEmis * uGains.z;
   lit = lit * 1.3 + albedo * 0.025;   // экспозиция: на скриншотах оригинала сцена светлее (HDR + bloom)
   // HDR оригинала: лампа Intensity 3 вплотную (внутри AttenuationStart) не выжигает текстуру в белое —
   // мягкое плечо по самому яркому каналу (оттенок сохраняется), до 0.62 без изменений, предел 1.0
@@ -149,11 +150,13 @@ void LightUniforms::init(GLuint prog) {
     sunDir = glGetUniformLocation(prog, "uSunDir"); img = glGetUniformLocation(prog, "uImg"); satC = glGetUniformLocation(prog, "uSatC"); lit = glGetUniformLocation(prog, "uLit");
     fl0 = glGetUniformLocation(prog, "uFl0"); fl1 = glGetUniformLocation(prog, "uFl1"); fl2 = glGetUniformLocation(prog, "uFl2"); origin = glGetUniformLocation(prog, "uOrigin");
     shOn = glGetUniformLocation(prog, "uShOn"); sunVP = glGetUniformLocation(prog, "uSunVP");
+    gains = glGetUniformLocation(prog, "uGains");
     // сэмплер тени — на своём юните 7: иначе он делит юнит 0 с обычной текстурой (разные типы сэмплеров -> отказ отрисовки)
     GLint cur = 0; glGetIntegerv(GL_CURRENT_PROGRAM, &cur);
     glUseProgram(prog);
     GLint ss = glGetUniformLocation(prog, "uSunSh"); if (ss >= 0) glUniform1i(ss, 7);
     if (shOn >= 0) glUniform1f(shOn, 0.f);
+    glUniform4f(gains,1.f,1.f,1.f,1.f);
     glUseProgram((GLuint)cur);
 }
 
@@ -1252,15 +1255,31 @@ void Level::uploadLights(const LightUniforms& u, const L4& l) const {
     for (int i = 0; i < 5; i++) glUniform4fv(u.L[i], 4, d[i]);
 }
 
-void Level::applyArea(const LightUniforms& u, const float* origin) const {
+void Level::applyArea(const LightUniforms& u, const float* origin, float ambientBoost) const {
     glUniform1f(u.lit, areaSet ? 1.f : 0.f);
+    glUniform4f(u.gains, ambientGain, sunGain, emissiveGain, specularGain);
     float z[3] = {0, 0, 0};
     glUniform3fv(u.origin, 1, origin ? origin : z);
-    glUniform4fv(u.fl0, 4, &dynP[0][0]);
-    glUniform4fv(u.fl1, 4, &dynC[0][0]);
-    if (u.fl2 >= 0) glUniform4fv(u.fl2, 4, &dynD[0][0]);
+    // Scale only the four transient lights. Authored lamps have their own light lists.
+    if (lightGain <= 0.f) {
+        static constexpr float disabled[16] = {};
+        glUniform4fv(u.fl0, 4, disabled); // zero radius skips attenuation in both shader paths
+    } else {
+        glUniform4fv(u.fl0, 4, &dynP[0][0]);
+        if (lightGain == 1.f) glUniform4fv(u.fl1, 4, &dynC[0][0]);
+        else {
+            float colors[4][4] = {};
+            for (int i=0; i<4; ++i) for (int c=0; c<3; ++c) colors[i][c] = dynC[i][c] * lightGain;
+            glUniform4fv(u.fl1, 4, &colors[0][0]);
+        }
+        if (u.fl2 >= 0) glUniform4fv(u.fl2, 4, &dynD[0][0]);
+    }
     if (!areaSet) return;
-    glUniform3fv(u.amb, 1, area.ambient); glUniform3fv(u.sun, 1, area.sun); glUniform3fv(u.sun2, 1, area.sun2);
+    // Pre-scale zone colors on the CPU, once per draw group instead of per fragment.
+    glUniform3f(u.amb, (area.ambient[0]+ambientBoost*.85f)*ambientGain,
+                (area.ambient[1]+ambientBoost*.95f)*ambientGain, (area.ambient[2]+ambientBoost)*ambientGain);
+    glUniform3f(u.sun, area.sun[0]*sunGain, area.sun[1]*sunGain, area.sun[2]*sunGain);
+    glUniform3f(u.sun2, area.sun2[0]*sunGain, area.sun2[1]*sunGain, area.sun2[2]*sunGain);
     glUniform3fv(u.sunDir, 1, area.sunDir);
     if (u.shOn >= 0) glUniform1f(u.shOn, shOk && sunShadows ? 1.f : 0.f);
     if (shOk && sunShadows) {
@@ -1329,7 +1348,7 @@ void Level::draw(const float* viewProj, const float* camPos, const float planes[
     glUniformMatrix4fv(uVP, 1, GL_FALSE, viewProj);
     glUniform3fv(uCam, 1, camPos);
     glUniform3fv(uFog, 1, fogColor);
-    glUniform1f(uFogD, fogDensity);
+    glUniform1f(uFogD, fogD());
     glUniform1f(uFogM, fogMax);
     glUniform1i(uTex, 0);
     glUniform1i(uNrm, 1);
@@ -1478,7 +1497,7 @@ void Level::updateSunShadow(const float* cam) {
     const float R = shadowMode == 1 ? 100.f : shadowMode == 3 ? 90.f : 200.f, DEPTH = 350.f;
     const int N = shadowMode == 1 ? 1024 : 2048;
     if (shadowFailed == shadowMode) { shOk = false; return; }
-    if (!sunShadows || !areaSet) { shOk = false; return; }
+    if (!sunShadows || !areaSet || sunGain <= 0.f) { shOk = false; return; }
     if (area.sun[0] + area.sun[1] + area.sun[2] < 0.05f || area.sunDir[2] < 0.05f) { shOk = false; return; }   // солнца нет или под горизонтом
     float dx = cam[0] - shCenter[0], dy = cam[1] - shCenter[1], dz = cam[2] - shCenter[2];
     // Keep a static map until the sun or frustum changes. Rate-limit updates

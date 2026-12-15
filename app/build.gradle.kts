@@ -5,11 +5,11 @@ android {
     compileSdk = 34
     ndkVersion = "26.1.10909125"
     defaultConfig {
-        applicationId = "com.dimobox.hrmobile"
+        applicationId = "com.dimobox.hrmobile.beta"
         minSdk = 26
         targetSdk = 34
-        versionCode = 37
-        versionName = "beta37"
+        versionCode = 38
+        versionName = "beta38"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { cppFlags += "-std=c++17"; arguments += "-DANDROID_STL=c++_static" } }
     }

@@ -92,6 +92,7 @@ extern const char* HR_LIGHT_GLSL;
 struct LightUniforms {
     GLint L[5] = {-1, -1, -1, -1, -1}, amb = -1, sun = -1, sun2 = -1, sunDir = -1, img = -1, satC = -1, lit = -1, fl0 = -1, fl1 = -1, fl2 = -1, origin = -1;
     GLint shOn = -1, sunVP = -1;   // тень солнца (uSunSh — всегда юнит 7)
+    GLint gains = -1;
     void init(GLuint prog);
 };
 
@@ -227,7 +228,7 @@ public:
     float envMul = 1.f;   // множитель отражений (меню: в оригинале металл суше)
     void setFlash(const float* p, const float* c, float r) { setDyn(0, p, c, r); }
     // для других шейдеров: зона, вспышка, источники вокруг точки (origin — сдвиг координат шейдера к миру)
-    void applyArea(const LightUniforms& u, const float* origin) const;
+    void applyArea(const LightUniforms& u, const float* origin, float ambientBoost = 0.f) const;
     void applyLightsAt(const LightUniforms& u, const float* c, float r) const;
     void destroy();
 
@@ -238,7 +239,7 @@ public:
     size_t vertCount = 0, triTotal = 0;
     size_t propCount() const { return inst.size() > 0 ? inst.size() - 1 : 0; }
     size_t modelCount() const { return models.size(); }
-    float fogD() const { return fogDensity; }
+    float fogD() const { return fogDensity * fogGain; }
     float fogM() const { return fogMax; }
     float fogColor[3] = {0.10f, 0.12f, 0.15f};
 
@@ -291,6 +292,9 @@ public:
     bool normalMaps = true;     // карты нормалей и блики (настройка)
     bool envMaps = true;        // отражения кубов (HR_NOENV=1 — выкл, для сравнения)
     float wetness = 0.f, ripple = 0.5f, reflectGain = 1.f;
+    // User multipliers, 0..2. Never bake them into area or material data.
+    float ambientGain = 1.f, sunGain = 1.f, lightGain = 1.f;
+    float emissiveGain = 1.f, specularGain = 1.f, fogGain = 1.f;
     bool lowCostWet = false;    // одна выборка куба для материала и воды, без ряби
     bool envDbg = false;        // HR_NOENV=2: показывать только отражение
     bool details = true;        // детальные цвет и нормали (HR_NODET=1 — выкл, для сравнения)

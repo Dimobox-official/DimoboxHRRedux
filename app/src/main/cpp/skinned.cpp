@@ -626,7 +626,10 @@ void SkinRenderer::drawPieces(const SkinnedModel& m, const std::vector<float>& p
         lightLevel->applyArea(*lu, origin);
         float c[3] = {models[12] + origin[0], models[13] + origin[1], models[14] + origin[2] + 0.8f};
         lightLevel->applyLightsAt(*lu, c, 3.f);
-    } else glUniform1f(lu->lit, 0.f);
+    } else {
+        glUniform1f(lu->lit, 0.f);
+        glUniform4f(lu->gains,1.f,1.f,1.f,1.f);
+    }
     glBindVertexArray(m.vao);
     GLuint lastT = ~0u;
     for (int i = 0; i < n; i++) {
@@ -651,11 +654,13 @@ void SkinRenderer::draw(const SkinnedModel& m, const float* model, const std::ve
     glUniform1f(uFlash, flash);
     glUniform1f(uMetal, m.darkMetal ? 1.f : 0.f);
     if (lightLevel && !unlit) {
-        lightLevel->applyArea(*lu, origin);
-        if (ambBoost > 0) { const float* am = lightLevel->areaLight().ambient; glUniform3f(lu->amb, am[0] + ambBoost * 0.85f, am[1] + ambBoost * 0.95f, am[2] + ambBoost); }
+        lightLevel->applyArea(*lu, origin, std::max(0.f, ambBoost));
         float c[3] = {model[12] + origin[0], model[13] + origin[1], model[14] + origin[2] + 0.8f};
         lightLevel->applyLightsAt(*lu, c, 1.2f);
-    } else glUniform1f(lu->lit, 0.f);
+    } else {
+        glUniform1f(lu->lit, 0.f);
+        glUniform4f(lu->gains,1.f,1.f,1.f,1.f);
+    }
     glBindVertexArray(vaoOverride ? vaoOverride : m.vao);
     for (auto& g : bodyOnly ? m.bodyGroups : m.groups) {
         glBindTexture(GL_TEXTURE_2D, g.tex);

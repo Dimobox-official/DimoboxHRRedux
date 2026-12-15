@@ -8,8 +8,15 @@
 
 class Archives {
 public:
+    Archives() = default;
+    ~Archives();
+    Archives(const Archives&) = delete;
+    Archives& operator=(const Archives&) = delete;
     // открывает все pc_arch_*.bin в папке; возвращает число архивов
     int open(const std::string& dir);
+    // Takes ownership of every fd, in filename order. On failure closes the entire
+    // batch and returns 0 without replacing the current archive set.
+    int openFds(std::vector<int> descriptors);
     bool has(const std::string& name) const;
     bool read(const std::string& name, std::vector<uint8_t>& out) const;
     // поиск по имени файла без пути и расширения (например "concrete_1_d" + ".dds")
@@ -23,6 +30,8 @@ public:
     bool locate(const std::string& name, int& fd, uint64_t& offset, uint64_t& size) const;
 
 private:
+    bool indexArchive(int fd, const std::string& label);
+    int replaceWith(Archives& next);
     struct Entry { int file; uint32_t us, cs; uint64_t off; };
     std::vector<int> fds;
     std::vector<uint64_t> bases;

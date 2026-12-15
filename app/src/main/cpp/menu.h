@@ -25,6 +25,16 @@ struct MenuAction {
     const char* url = nullptr;   // OpenUrl: ссылка автора
 };
 
+struct LookSettings {
+    bool enabled = true;
+    float ambientGain = 1.f, sunGain = 1.f, lightGain = 1.f;
+    float emissiveGain = 1.f, specularGain = 1.f, fogGain = 1.f;
+    float temperature = 0.f, tint = 0.f, vibrance = 0.f, gamma = 1.f;
+    float shadows = 0.f, highlights = 0.f;
+    float aberration = 0.f, distortion = 0.f, softGlow = 0.f, grainAmount = 0.f;
+    float vignetteRadius = .5f, vignetteSoftness = .5f;
+};
+
 struct DebugFlags { bool god = false, infAmmo = false, noEnemies = false; float sens = 1.f; int lang = 0; /* 0 — русский, 1 — English */
                     bool unlockAll = false; // временно, без записи в menu.cfg
                     float fov = 70.f, gunFov = 58.f; /* угол обзора камеры и оружия, градусы */
@@ -47,6 +57,7 @@ struct DebugFlags { bool god = false, infAmmo = false, noEnemies = false; float 
                      bool texUpscale = false, vsync = true, lowCostWet = false;
                      int aniso = 1, fpsLimit = 0;
                      float contrast = 1.f, vignetteAmount = 0.f;
+                     LookSettings look;
                      float cameraBob = 1.f, cameraRoll = 1.f, cameraShake = 1.f, cameraSpeedFov = 1.f;
                      void resetGraphics() {
                          // Keep input, gameplay, camera and headset settings intact.
@@ -62,6 +73,7 @@ struct DebugFlags { bool god = false, infAmmo = false, noEnemies = false; float 
                          fxaa = defaults.fxaa; contrast = defaults.contrast; vignetteAmount = defaults.vignetteAmount;
                          texUpscale = defaults.texUpscale; vsync = defaults.vsync;
                          aniso = defaults.aniso; fpsLimit = defaults.fpsLimit;
+                         look = defaults.look;
                          lowCostWet = false;
                      }
                      void atomPreset() {
@@ -72,8 +84,11 @@ struct DebugFlags { bool god = false, infAmmo = false, noEnemies = false; float 
                          preset(2); wetness=.78f; ripple=.7f; reflectGain=1.15f; drops=.42f;
                          sharpness=.2f; ao=.55f; ssr=.5f; exposure=1.15f;
                          fxaa = true; contrast = 1.03f; vignetteAmount = .12f;
+                         look.temperature = -.08f; look.vibrance = .12f; look.highlights = -.08f;
+                         look.emissiveGain = 1.05f; look.softGlow = .08f;
                      }
                      void preset(int i) {
+                         look = LookSettings{};
                          lowCostWet = false;
                          fxaa = false; contrast = 1.f; vignetteAmount = 0.f;
                          texUpscale = i == 2; aniso = i == 2 ? 8 : 1;
@@ -112,7 +127,9 @@ public:
     int pick(const float* o, const float* d, bool click, float* hitP);
     const float* viewPos() const { return camPos; }
     const float* viewFwd() const { return camFwd; }
-    void tap(float x, float y);         // касание экрана (пиксели)
+    void tap(float x, float y, int pointer, float screenX); // x с поправкой Cardboard, screenX — исходная координата
+    void dragSlider(int pointer, float screenX);
+    void finishSlider(int pointer = -1);
     void hover(float x, float y);       // мышь без нажатия: подсветка пункта
     const char* urlReq = nullptr;       // ссылка, которую надо открыть (забирает main)
     void key(int k);                    // клавиатура: 1 вверх, 2 вниз, 3 выбрать, 4 назад, 5 влево, 6 вправо
@@ -130,12 +147,18 @@ public:
     std::string text(const std::string& key, const char* def) const { return str(key, def); }
     void loadLevelText(const std::string& levelName);
     void refresh() { int k = page; buildPages(); page = k; }   // пересобрать подписи (галочки) после смены настроек снаружи
+    bool previewLook() const;
     void store() { saveCfg(); }
     Level* bgLevel() { return bg && bg->vertCount ? bg.get() : nullptr; }
     std::function<void()> afterScene;
     int vpW = 0;
     bool head = false; float headYaw = 0, headPitch = 0, headFov = 0;   // Cardboard: поворот головы (гироскоп) и обзор вокруг камеры меню   // Cardboard: ширина области вывода (буфер глаза шире раскладки W) — 0 — как W   // после 3D-сцены, до окна меню (постобработка)
 private:
+    struct SliderDrag {
+        int pointer = -1, option = -1, page = -1, tick = -1;
+        float start = 0, width = 1;
+        bool dirty = false;
+    } slider;
     int binding = -1;
     bool invalidKey = false;
     void saveCfg();

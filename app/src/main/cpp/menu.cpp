@@ -2,6 +2,7 @@
 #include "menu.h"
 #include "music.h"
 #include <cstdio>
+#include <cstdlib>
 #include "hud.h"
 #include "hkt.h"
 #include <algorithm>
@@ -129,6 +130,69 @@ void Menu::loadLevelText(const std::string& levelName) {
 static constexpr int textureFilters[] = {1, 2, 4, 8, 16};
 static constexpr int frameLimits[] = {0, 30, 60, 90, 120, 144};
 
+namespace {
+// A single table determines file order, labels, ranges and slider bindings.
+// Keep the order of look1 stable for existing menu.cfg files.
+struct LookSlider {
+    float LookSettings::*field;
+    const char* ru;
+    const char* en;
+    float lo, hi, step;
+};
+constexpr LookSlider lookSliders[] = {
+    {&LookSettings::ambientGain, "Фоновый свет", "Ambient light", 0, 2, .05f},
+    {&LookSettings::sunGain, "Солнечный свет", "Sunlight", 0, 2, .05f},
+    {&LookSettings::lightGain, "Источники света", "Local lights", 0, 2, .05f},
+    {&LookSettings::emissiveGain, "Самосвечение", "Emission", 0, 2, .05f},
+    {&LookSettings::specularGain, "Блики", "Specular", 0, 2, .05f},
+    {&LookSettings::fogGain, "Туман", "Fog", 0, 2, .05f},
+    {&LookSettings::temperature, "Температура", "Temperature", -1, 1, .02f},
+    {&LookSettings::tint, "Оттенок", "Tint", -1, 1, .02f},
+    {&LookSettings::vibrance, "Сочность", "Vibrance", -1, 1, .02f},
+    {&LookSettings::gamma, "Гамма", "Gamma", .5f, 1.5f, .01f},
+    {&LookSettings::shadows, "Тени", "Shadows", -1, 1, .02f},
+    {&LookSettings::highlights, "Светлые тона", "Highlights", -1, 1, .02f},
+    {&LookSettings::aberration, "Хром. аберрация", "Chromatic fringe", 0, 1, .01f},
+    {&LookSettings::distortion, "Искажение линзы", "Lens distortion", 0, 1, .01f},
+    {&LookSettings::softGlow, "Мягкое свечение", "Soft glow", 0, 1, .01f},
+    {&LookSettings::grainAmount, "Сила зерна", "Grain amount", 0, 1, .01f},
+    {&LookSettings::vignetteRadius, "Радиус виньетки", "Vignette radius", 0, 1, .01f},
+    {&LookSettings::vignetteSoftness, "Мягкость краёв", "Edge softness", 0, 1, .01f}
+};
+constexpr int lookCount = sizeof(lookSliders) / sizeof(lookSliders[0]);
+static_assert(lookCount == 3 * 6, "Six sliders per look page");
+constexpr int lookPage = 19, lookLink = 26, lookSwitch = 29, lookFirst = 1000;
+const LookSlider* lookSlider(int id) {
+    return id >= lookFirst && id < lookFirst + lookCount ? &lookSliders[id-lookFirst] : nullptr;
+}
+
+void saveLook(FILE* file, const LookSettings& look) {
+    fprintf(file, "look1 %d", int(look.enabled));
+    for (const auto& s : lookSliders) fprintf(file, " %.2f", look.*s.field);
+    fprintf(file, "\n");
+}
+
+void loadLook(FILE* file, LookSettings& look) {
+    char line[512];
+    while (fgets(line, sizeof(line), file)) {
+        if (strncmp(line, "look1 ", 6) != 0) continue;
+        if ((line[6] != '0' && line[6] != '1') || line[7] != ' ') continue;
+        LookSettings values;
+        values.enabled = line[6] == '1';
+        char* cur = line + 8;
+        for (const auto& s : lookSliders) {
+            char* end = nullptr;
+            float value = std::strtof(cur, &end);
+            if (cur == end) return; // discard an incomplete line
+            if (std::isfinite(value)) values.*s.field = std::max(s.lo, std::min(s.hi, value));
+            cur = end;
+        }
+        look = values;
+        return;
+    }
+}
+}
+
 // Use the same values for file validation and the menu. Invalid entries fall back to defaults.
 template<size_t N>
 static int graphicsChoice(const int (&options)[N], int value, bool advance) {
@@ -153,6 +217,7 @@ void Menu::saveCfg() {
         fprintf(f, "controls1 %.3f %.3f %d %d",controls.vertical,controls.deadZone,controls.sprint,(int)controls.invert);
         for (int code : controls.keys) fprintf(f, " %d",code);
         fprintf(f, "\n");
+        saveLook(f, flags.look);
         fclose(f); }
 }
 
@@ -187,7 +252,7 @@ bool Menu::init(const Archives& A, Mixer* mixer, Hud* h, const std::vector<std::
                     if (fscanf(f,"%d %f %f %f %f %f %f",&aa,&contrast,&edge,&bob,&roll,&shake,&speed)==7) {
                         flags.fxaa = aa!=0;
                         flags.contrast = std::max(.6f,std::min(1.4f,contrast));
-                        flags.vignetteAmount = std::max(0.f,std::min(1.f,edge));
+                        flags.vignetteAmount = std::isfinite(edge) ? std::max(0.f,std::min(1.f,edge)) : 0.f;
                         auto motion = [](float x) { return std::max(0.f,std::min(1.5f,x)); };
                         flags.cameraBob = motion(bob); flags.cameraRoll = motion(roll);
                         flags.cameraShake = motion(shake); flags.cameraSpeedFov = motion(speed);
@@ -222,6 +287,7 @@ bool Menu::init(const Archives& A, Mixer* mixer, Hud* h, const std::vector<std::
           valid = fscanf(f,"%d",&*it)==1 && assignable(*it) && std::find(read.keys.begin(),it,*it)==it;
       }
       if (valid) { read.invert = inv != 0; controls = read; }
+      loadLook(f, flags.look);
       fclose(f); }
 #ifdef HR_PC
     if (const char* p = getenv("HR_PRESET")) {
@@ -402,6 +468,7 @@ bool Menu::init(const Archives& A, Mixer* mixer, Hud* h, const std::vector<std::
 
 // ползунки: id -> (мин, макс, шаг)
 static bool optRange(int id, float& lo, float& hi, float& st) {
+    if (const auto* s = lookSlider(id)) { lo = s->lo; hi = s->hi; st = s->step; return true; }
     switch (id) {
     case 20: lo = 0.1f; hi = 4.0f; st = 0.1f; return true;
     case 58: lo = .25f; hi = 2.f; st = .05f; return true;
@@ -423,6 +490,7 @@ static bool optRange(int id, float& lo, float& hi, float& st) {
     return false;
 }
 static float* optPtr(DebugFlags& f, int id) {
+    if (const auto* s = lookSlider(id)) return &(f.look.*s->field);
     if (id == 70) return &f.contrast;
     if (id == 71) return &f.vignetteAmount;
     if (id == 72) return &f.cameraBob;
@@ -450,12 +518,17 @@ float Menu::optGet(int id) const {
 void Menu::optSet(int id, float v01) {
     float lo, hi, st; if (!optRange(id, lo, hi, st)) return;
     float v = lo + std::max(0.f, std::min(1.f, v01)) * (hi - lo);
-    v = lo + roundf((v - lo) / st) * st;
+    v = std::max(lo, std::min(hi, lo + roundf((v - lo) / st) * st));
     if (id == 58) controls.vertical = v;
     else if (id == 59) controls.deadZone = v;
     else if (id == 32) flags.dist = (int)(v + 0.5f); else *optPtr(flags, id) = v;
     int keep = page; buildPages(); page = keep;
-    saveCfg();
+    if (slider.pointer < 0) saveCfg();
+}
+
+bool Menu::previewLook() const {
+    return phase != Startup && (page == 4 || (page >= 7 && page <= 10) ||
+        page == 12 || (page >= lookPage && page < lookPage + 3));
 }
 
 void Menu::buildPages() {
@@ -532,7 +605,7 @@ void Menu::buildPages() {
         {T("Текстуры и экран","Textures and display"),19},
         CB(T("Отражения","Reflections"),43,flags.reflection),
         {T("Цвет и резкость","Color and sharpness"),15}, {T("Дождь и лужи","Rain and puddles"),16},
-        {T("Экранные эффекты","Screen effects"),18}, {back,7}};
+        {T("Свет и эффекты","Lighting and effects"),18}, {back,7}};
     pages.push_back(adv);
     Page presets; presets.large = true; presets.title = T("Профили","Presets");
     presets.items = {{T("Экономия","Economy"),46},{T("Atom с отражениями","Atom reflections"),55},{T("Баланс","Balanced"),47},{T("Высокое","High"),48},
@@ -563,12 +636,15 @@ void Menu::buildPages() {
         SL(T("Обзор на бегу","Speed FOV"),75,"%.0f%%",flags.cameraSpeedFov*100),
         {T("Сбросить движение","Reset motion"),54},{back,4}};
     pages.push_back(motion);
-    Page screen; screen.large = true; screen.title = T("Экранные эффекты","Screen effects");
+    const std::string lookTitles[] = {T("Освещение","Lighting"), T("Цветокоррекция","Color grading"), T("Оптика","Optics")};
+    const Item lookToggle = CB(T("Доп. обработка","Extra processing"), lookSwitch, flags.look.enabled);
+    Page screen; screen.large = true; screen.title = T("Свет и эффекты","Lighting and effects");
     screen.items = {
+        lookToggle,
+        {lookTitles[0],lookLink}, {lookTitles[1],lookLink+1}, {lookTitles[2],lookLink+2},
         CB(T("Сглаживание FXAA","FXAA"),76,flags.fxaa),
-        CB(T("Зерно","Grain"),44,flags.grain),
-        CB(T("Виньетка","Vignette"),45,flags.vignette),
-        SL(T("Затемнение краёв","Edge shading"),71,"%.0f%%",flags.vignetteAmount*100),
+        CB(T("Зерно карты","Map grain"),44,flags.grain),
+        CB(T("Виньетка карты","Map vignette"),45,flags.vignette),
         {back,13}};
     pages.push_back(screen);
     Page display; display.large = true; display.title = T("Текстуры и экран","Textures and display");
@@ -644,6 +720,24 @@ void Menu::buildPages() {
     hint(T("Во весь экран","Full screen"),"F11");
 #endif
     guide.items.push_back({back,82}); pages.push_back(guide);
+    // Pages 19-21. Keep the master switch visible while previewing each group.
+    for (int group = 0; group < 3; ++group) {
+        Page p;
+        p.large = true;
+        p.title = lookTitles[group];
+        p.items.push_back(lookToggle);
+        for (int i = group*6; i < (group+1)*6; ++i) {
+            const auto& s = lookSliders[i];
+            if (s.field == &LookSettings::vignetteRadius)
+                p.items.push_back(SL(T("Сила виньетки","Vignette amount"),71,"%.0f%%",flags.vignetteAmount*100));
+            const float value = flags.look.*s.field;
+            const bool gamma = s.field == &LookSettings::gamma;
+            const char* fmt = gamma ? "%.2f" : s.lo < 0 && value > 0 ? "+%.0f%%" : "%.0f%%";
+            p.items.push_back(SL(T(s.ru,s.en), lookFirst+i, fmt, gamma ? value : value*100));
+        }
+        p.items.push_back({back,18});
+        pages.push_back(p);
+    }
 }
 
 void Menu::storyCue(bool opening) {
@@ -713,7 +807,12 @@ void Menu::activate(int id) {
     if (id < 0) return;
     if (binding >= 0) { captureKey(AKEYCODE_ESCAPE,true); return; }
     if (id>=90 && id<100) { binding=id-90; invalidKey=false; refresh(); return; }
-    if (id==20 || id==58 || id==59) {
+    if (id == lookSwitch) {
+        flags.look.enabled = !flags.look.enabled;
+        sfx(sAccept.ok()?sAccept:sClick,.8f);
+        refresh(); saveCfg(); return;
+    }
+    if (id==20 || id==58 || id==59 || (page != 1 && lookSlider(id))) {
         float lo,hi,step; optRange(id,lo,hi,step);
         float current=optGet(id);
         optSet(id,current>.999f?0.f:current+step/(hi-lo));
@@ -731,7 +830,7 @@ void Menu::activate(int id) {
         sfx(sAccept.ok()?sAccept:sClick,.8f);
         refresh(); saveCfg(); return;
     }
-    bool toggle = (id >= 10 && id <= 12) || (id >= 20 && id <= 45) || id == 57 || (id >= 60 && id <= 81);
+    bool toggle = (id >= 10 && id <= 12) || (id >= 20 && id <= 25) || (id >= 30 && id <= 45) || id == 57 || (id >= 60 && id <= 81);
     if (toggle) sfx(sAccept.ok() ? sAccept : sClick, 0.8f); else { sfx(sClick, 0.8f); sfx(sButton, 0.5f); }
     int to = -1;
     if (id == 0) to = 0;
@@ -746,6 +845,7 @@ void Menu::activate(int id) {
     else if (id == 56) to = 14;
     else if (id >= 82 && id <= 85) to = id - 67;
     else if (id >= 13 && id <= 19) to = id - 6;
+    else if (id >= lookLink && id < lookLink+3) to = lookPage + id - lookLink;
     else if ((id >= 46 && id <= 49) || id == 53 || id == 55) {
         if (id == 53) flags.resetGraphics();
         else if (id == 55) flags.atomPreset();
@@ -852,7 +952,31 @@ MenuAction Menu::update(float dt) {
     return MenuAction();
 }
 
-void Menu::tap(float x, float y) {
+void Menu::finishSlider(int pointer) {
+    if (slider.pointer < 0 || (pointer >= 0 && pointer != slider.pointer)) return;
+    const bool dirty = slider.dirty;
+    slider = {};
+    if (dirty) saveCfg();
+}
+
+void Menu::dragSlider(int pointer, float screenX) {
+    if (slider.pointer < 0 || slider.pointer != pointer) return;
+    if (phase != Shown || page != slider.page) { finishSlider(); return; }
+    float lo, hi, step;
+    if (!optRange(slider.option, lo, hi, step)) { finishSlider(); return; }
+    float value = std::max(0.f, std::min(1.f, (screenX - slider.start) / slider.width));
+    // Не перестраиваем страницы на каждом пикселе при движении между делениями.
+    int tick = (int)roundf(value * (hi - lo) / step);
+    if (tick == slider.tick) return;
+    slider.tick = tick;
+    hotT = .25f;
+    float previous = optGet(slider.option);
+    optSet(slider.option, value);
+    slider.dirty |= previous != optGet(slider.option);
+}
+
+void Menu::tap(float x, float y, int pointer, float screenX) {
+    finishSlider();
     if (phase != Shown) return;
     for (auto& h : hits) {
         if (x < h.x0 || x > h.x1 || y < h.y0 || y > h.y1) continue;
@@ -860,14 +984,27 @@ void Menu::tap(float x, float y) {
         if (!it.enabled) return;
         hot = h.idx; hotT = 0.25f;
         sfx(sHover, 14.f);
-        if (it.kind == 1 && h.x1 > h.x0) { float wx = 0.05f + 0.9f * (x - h.x0) / (h.x1 - h.x0); if (wx > 0.46f && wx < 0.8f) { optSet(it.id, (wx - 0.5f) / 0.26f); return; } }
+        if (it.kind == 1 && h.x1 > h.x0 && binding < 0) {
+            const float scale = (h.x1 - h.x0) / .9f;
+            const float wx = .05f + (x - h.x0) / scale;
+            if (wx > .46f && wx < .8f) {
+                // Зафиксировать исходный глаз и границы дорожки даже при изменении IPD или FOV.
+                slider.pointer = pointer;
+                slider.page = page;
+                slider.option = it.id;
+                slider.start = screenX + (.5f - wx) * scale;
+                slider.width = .26f * scale;
+                dragSlider(pointer, screenX);
+                return;
+            }
+        }
         activate(it.id);
         return;
     }
 }
 
 void Menu::hover(float x, float y) {
-    if (phase != Shown) return;
+    if (phase != Shown || slider.pointer >= 0) return;
     for (auto& h : hits) {
         if (x < h.x0 || x > h.x1 || y < h.y0 || y > h.y1) continue;
         if (!pages[page].items[h.idx].enabled) return;
@@ -879,6 +1016,7 @@ void Menu::hover(float x, float y) {
 }
 
 void Menu::key(int k) {
+    finishSlider();
     if (phase != Shown || pages.empty()) return;
     rayHot = false;
     const auto& its = pages[page].items;
@@ -901,6 +1039,7 @@ void Menu::key(int k) {
 }
 
 int Menu::pick(const float* o, const float* d, bool click, float* hitP) {
+    if (click) finishSlider();
     if (phase != Shown || !plateOk) return -1;
     const float* A = plateM; const float* B = plateM + 4; const float* C = plateM + 12;
     float n[3] = {A[1] * B[2] - A[2] * B[1], A[2] * B[0] - A[0] * B[2], A[0] * B[1] - A[1] * B[0]};
