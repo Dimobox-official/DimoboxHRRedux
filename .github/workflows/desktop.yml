@@ -1,0 +1,46 @@
+name: Build SDL desktop
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/beta37-studio]
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/desktop.yml'
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libsdl2-dev zlib1g-dev xvfb xauth libgl1-mesa-dri
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: brew list sdl2 >/dev/null 2>&1 || brew install sdl2
+      - name: Compile desktop player
+        run: |
+          cmake -S desktop -B build-desktop -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-desktop --parallel 3
+      - name: Check Linux graphics context
+        if: runner.os == 'Linux'
+        run: xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 SDL_AUDIODRIVER=dummy build-desktop/DimoboxHRRedux --check-gl
+      - name: Pack standalone executable and UI resources
+        run: tar -C build-desktop -czf DimoboxHRRedux-${{ matrix.os }}.tar.gz DimoboxHRRedux assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DimoboxHRRedux-${{ matrix.os }}
+          path: DimoboxHRRedux-${{ matrix.os }}.tar.gz
+          if-no-files-found: error
