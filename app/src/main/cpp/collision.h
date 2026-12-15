@@ -30,6 +30,8 @@ public:
     // подвижные коробки (blocker, силовые поля, ворота, двери): m — матрица мира (столбцы — оси с масштабом),
     // mn/mx — коробка в локальных координатах; on — участвует в столкновениях
     int addBox(const float* m, const float* mn, const float* mx);
+    // Проверить ориентацию импортированного пандуса по статическим ступеням.
+    bool alignStairRamp(float* m, const float* mn, const float* mx) const;
     void setBox(int id, const float* m);
     // подвижный объект сталкивается своими треугольниками (локальные, 9 float на треугольник), а не коробкой по габаритам
     void setBoxMesh(int id, const std::vector<float>& localTris, const float* m) { if (id >= 0 && id < (int)boxes.size() && !localTris.empty()) { boxes[id].lt = localTris; setBox(id, m); } }

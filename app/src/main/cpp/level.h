@@ -100,6 +100,7 @@ struct Instance {
     float m[16];            // матрица мира (по столбцам)
     float c[3], r;          // описанная сфера в мире
     bool hidden = false;    // подобранный предмет и т.п.
+    bool powered = true;    // cable instances keep their geometry when the circuit is off
     bool dyn = false;       // может пропасть/двигаться — рисуется отдельно
     bool merged = false;    // вошёл в пакет неподвижной геометрии
     bool mergeDyn = false;  // физ. предмет: в пакете, пока покоится; при первом движении вырезается
@@ -205,6 +206,10 @@ public:
     size_t lightCount() const { return lights.size(); }
     const LevelLight& lightAt(size_t i) const { return lights[i]; }
     // взорванная машина / разбитая лампа: её свет и ореолы гаснут (экземпляр при этом может остаться — корпус)
+    void setPowered(int id, bool powered) {
+        if (id >= 0 && id < (int)inst.size()) inst[id].powered = powered;
+    }
+    bool isPowered(int id) const { return id >= 0 && id < (int)inst.size() && inst[id].powered; }
     void lightsOff(int instId) {
         if (instId < 0) return;
         for (auto& L : lights) if (L.inst == instId) { L.col[0] = L.col[1] = L.col[2] = 0; }

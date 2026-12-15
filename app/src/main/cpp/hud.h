@@ -36,7 +36,10 @@ public:
     // прицел и метка попадания — поверх экрана
     void drawScreen(int W, int H, const HudState& s, float time);
     void drawStory(int W, int H, Menu& menu, const std::string& title, const std::string& body,
-                   const std::string& speaker, float age, float remaining, bool subtitle);
+                   const std::string& speaker, float age, float remaining, bool subtitle, bool hint, bool left = false);
+#ifdef HR_PC
+    bool storyPreview = false;
+#endif
     void drawUse(int W, int H, Menu& menu, float cx, float cy, float time);
     // панели на устройстве: матрицы переводят координаты разметки (x вправо, y вверх, 0..1) в clip-пространство
     void drawPanels(const float* barsMVP, const float* statsMVP, const HudState& s, float time);
@@ -56,14 +59,17 @@ private:
     GLuint frameTex = 0;
     float frameW = 512, frameH = 1024, frameScale = 1;
     int frameLang = -1;
+    GLuint upgradeTex = 0;
+    float upgradeW = 4096, upgradeH = 2048, upgradeScale = 1;
+    int upgradeLang = -1;
     bool loadAux(const Archives& A, const std::string& base, int slot);
     struct StoryLayout {
         int w = 0, h = 0, lang = -1;
         std::string titleKey, bodyKey, speaker, title, face;
         std::vector<std::string> lines;
         bool subtitle = false;
-        float textWidth = 0, lineH = 0, previousAge = -1;
-    } story;
+        float textWidth = 0, lineH = 0, previousAge = -1, width = 0;
+    } story, previewHint;
     void bindAt(int at);
     // спрайт, растянутый на w x h; uv — окно внутри спрайта (доли), поворот — доли оборота
     void spriteRect(const char* name, float cx, float cy, float w, float h, float r, float g, float b, float a, float rot = 0,

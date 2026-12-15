@@ -88,12 +88,19 @@ int World::find(int from, const std::string& path) const {
             auto r = byName.equal_range(first);
             // одинаковые имена в разных группах (bariera_00_lightning_005 у каждой перегородки) — берём ближайший к вызывающему
             float bd = 1e30f;
+            bool sameScope = false;
             for (auto it = r.first; it != r.second; ++it) {
                 const Ent& C = ents[it->second];
                 if (C.destroyed) continue;
                 float d = 0;
                 if (from >= 0) for (int k = 0; k < 3; k++) { float q = C.m[12 + k] - ents[from].m[12 + k]; d += q * q; }
-                if (d < bd) { bd = d; cur = it->second; }
+                // A top-level gate controller and six nested copies share the same name.
+                // A bare reference from the level addresses its sibling before template children.
+                const bool local = from >= 0 && ents[from].parent<0 && C.parent<0 &&
+                                   first.rfind("garage_gate_engine_",0)==0;
+                if ((local && !sameScope) || (local==sameScope && d<bd)) {
+                    bd = d; cur = it->second; sameScope=local;
+                }
             }
             if (cur < 0 && r.first != r.second) cur = r.first->second;
         }
@@ -120,8 +127,12 @@ void World::fire(int e, const std::string& ev) {
         if (t < 0 && liftRef(e, a.obj)) continue;   // on_activate/on_arrive/... лифта (script_object из lift.nut — не создаются)
         if (t < 0) { if (unknownFuncs++ < 30 || traceScripts()) LOGI("world: %s.%s — нет объекта '%s' (%s)", ents[e].name.c_str(), ev.c_str(), a.obj.c_str(), a.func.c_str()); continue; }
         if (traceScripts()) LOGI("event link #%d -> #%d %s delay=%.3f %s", e, t, a.obj.c_str(), a.delay, a.func.empty() ? "Activate()" : a.func.c_str());
-        if (a.delay > 0) pending.push_back({time + a.delay, t, a.func});
-        else call(t, a.func);
+        const Ent& dst = ents[t];
+        const bool circuit = ev=="OnBreak" && ents[e].kind==Ent::Phys &&
+             a.func.rfind("Deactivate(",0)==0 && (dst.isCable() || dst.kind==Ent::Barrier ||
+             dst.fieldTrigger() || dst.fieldRay() || dst.kind==Ent::Blocker);
+        if (a.delay > 0) pending.push_back({time + a.delay, t, a.func, circuit?e:-1});
+        else deliver(t, a.func, circuit?e:-1);
     }
 }
 
@@ -131,6 +142,18 @@ static bool argBool(const std::string& f) {
     const size_t start = f.find_first_not_of(" \t\r\n", p + 1);
     if (start == std::string::npos) return true;
     return f.compare(start, 5, "false") != 0 && f[start] != '0';
+}
+
+void World::deliver(int t, const std::string& fn, int source) {
+    // Only explicit OnBreak links disconnect a circuit. Keep the original delays.
+    if (source>=0 && t>=0 && t<(int)ents.size() && !ents[t].destroyed) {
+        auto& dst=ents[t];
+        if (dst.lostPowerFrom>=0) return;
+        dst.lostPowerFrom=source;
+        if (lvl && dst.inst>=0) lvl->lightsOff(dst.inst);
+        LOGI("power: #%d -> #%d %s off t=%.3f",source,t,dst.name.c_str(),time);
+    }
+    call(t,fn);
 }
 
 void World::call(int e, const std::string& fn) {
@@ -214,6 +237,7 @@ void World::call(int e, const std::string& fn) {
 void World::setActive(int e, bool on) {
     Ent& E = ents[e];
     if (E.destroyed) return;
+    if (on && E.lostPowerFrom>=0) return;
     if (on && E.kind == Ent::Generic && (E.name == "on_activate" || E.name == "on_arrive" || E.name == "on_door_closed" || E.name == "forcegodown" || E.name == "forcegoup")) {
         int L = E.parent;
         for (int k = 0; L >= 0 && ents[L].kind != Ent::Lift && k < 3; k++) L = ents[L].parent;
@@ -250,6 +274,17 @@ void World::setActive(int e, bool on) {
     if (on && !E.active && !E.snd.empty() && sound) sound(E.snd, &E.m[12]);
     bool was = E.active;
     E.active = on;
+    if (lvl && E.isCable()) lvl->setPowered(E.inst,on);
+    if (E.fieldTrigger() && !on) {
+        // A disabled trigger won't send OnLeave. Clear its live ray colliders explicitly.
+        for (int child : E.kids) {
+            Ent& c=ents[child];
+            if (!c.fieldRay() && c.chain.find("flare_barrier")==std::string::npos) continue;
+            if (E.lostPowerFrom>=0) c.lostPowerFrom=E.lostPowerFrom;
+            if (c.active) setActive(child,false);
+            if (lvl && c.box>=0) lvl->col.enableBox(c.box,false);
+        }
+    }
     if (on && E.extra == "level_completed" && !levelDone) {
         // Финал dlc1_boss_arena задаёт OutroObject вместо NextLevel.
         // Без него обработчик пустого NextLevel отправлял игрока на следующую карту.
@@ -292,9 +327,9 @@ void World::setActive(int e, bool on) {
     } else if (E.kind == Ent::Blocker) {
         if (lvl) lvl->col.enableBox(E.box, on);
     } else if (!E.bpts.empty() && E.box >= 0) {   // лучевая перегородка: невидимая стена, пока луч включён
-        if (lvl) lvl->col.enableBox(E.box, on && !E.destroyed);
+        if (lvl) lvl->col.enableBox(E.box, on && E.visible && !E.destroyed);
     } else if (E.kind == Ent::Barrier) {
-        if (lvl) { lvl->col.enableBox(E.box, on); lvl->setHidden(E.inst, !on); }
+        if (lvl) { lvl->col.enableBox(E.box, on && E.visible); lvl->setHidden(E.inst, !on || !E.visible); }
         if (sound && was != on) sound(on ? "energy_barrier_start" : "energy_barrier_stop", &E.m[12]);
     }
     if (was != on || E.kind == Ent::Animpath || E.kind == Ent::Generic) fire(e, on ? "OnActivate" : "OnDeactivate");
@@ -315,7 +350,10 @@ void World::destroy(int e) {
 void World::setVisible(int e, bool v) {
     Ent& E = ents[e];
     E.visible = v;
-    if (lvl && E.inst >= 0) lvl->setHidden(E.inst, !v || E.destroyed);
+    const bool field = E.kind==Ent::Barrier || E.fieldRay();
+    const bool show = v && !E.destroyed && (!field || (E.active && E.lostPowerFrom<0));
+    if (lvl && E.inst >= 0) lvl->setHidden(E.inst, !show);
+    if (lvl && field) lvl->col.enableBox(E.box,show);
 }
 
 void World::place(int e, const float* M) {
@@ -411,11 +449,15 @@ void World::build(Level& L) {
     int boxes = 0, anims = 0;
     for (size_t i = 0; i < ents.size(); i++) {
         Ent& E = ents[i];
+        if (E.isCable()) L.setPowered(E.inst,E.active);
         if (E.kind == Ent::Blocker) {
             float mn[3] = {E.tmin[0], E.tmin[1], E.tmin[2]}, mx[3] = {E.tmax[0], E.tmax[1], E.tmax[2]};
             // BlockType 1 стоят прямо перед пультами и рядами столбов по маршрутам ИИ (dlc1_factory_inside, level2) — игрока не держат;
             // игрока держит только 0
             if (E.blockType != 0) continue;
+            if (E.parent < 0 && E.name.rfind("blocker_poch", 0) == 0 &&
+                L.col.alignStairRamp(E.m, mn, mx))
+                LOGI("stairs: aligned %s at %.2f %.2f %.2f", E.name.c_str(), E.m[12], E.m[13], E.m[14]);
             E.box = L.col.addBox(E.m, mn, mx); boxes++;
             L.col.enableBox(E.box, E.active);
         } else if (E.bpts.size() >= 6 && E.btex.find("barrier") != std::string::npos) {
@@ -427,13 +469,13 @@ void World::build(Level& L) {
             for (int a = 0; a < 2; a++) { mn[a] -= 0.2f; mx[a] += 0.2f; }
             mn[2] -= 0.6f; mx[2] += 0.45f;
             E.box = L.col.addBox(E.m, mn, mx); boxes++;
-            L.col.enableBox(E.box, E.active && !E.destroyed);
+            L.col.enableBox(E.box, E.active && E.visible && !E.destroyed);
         } else if ((E.kind == Ent::Barrier || E.box == -2) && E.inst >= 0) {
             float mn[3], mx[3];
             float sc = 1.f;
             for (int a = 0; a < 3; a++) sc = std::max(sc, sqrtf(E.m[a * 4] * E.m[a * 4] + E.m[a * 4 + 1] * E.m[a * 4 + 1] + E.m[a * 4 + 2] * E.m[a * 4 + 2]));
             if (E.kind == Ent::Barrier && E.box != -2 && L.col.groupTris(E.inst) > 0) {   // неподвижный барьер с твёрдой моделью: сталкивается её треугольниками
-                E.box = -1; L.setHidden(E.inst, !E.active || E.destroyed); continue;
+                E.box = -1; L.setHidden(E.inst, !E.active || !E.visible || E.destroyed); continue;
             }
             bool got = L.instModelBox(E.inst, mn, mx);
             // фон (корабли и небо из background_anims): огромные модели на путях — без столкновений, иначе выталкивают героя
@@ -454,7 +496,7 @@ void World::build(Level& L) {
                 if (!cab) L.col.setBoxMesh(E.box, L.instColTris(E.inst), E.m);   // форма модели, а не её габарит (ворота tk_gate_03 — 36 м)
                 L.col.enableBox(E.box, E.active && !E.destroyed);
             } else E.box = -1;
-            if (E.kind == Ent::Barrier) L.setHidden(E.inst, !E.active);
+            if (E.kind == Ent::Barrier) { L.setHidden(E.inst, !E.active || !E.visible || E.destroyed); L.col.enableBox(E.box,E.active && E.visible && !E.destroyed); }
         }
     }
     {   // проверка: что поедет по путям, но сталкивается неподвижными треугольниками (после открытия — невидимая стена)
@@ -530,7 +572,7 @@ void World::update(float dt, float* pl, const float* eye, const float* fwd) {
     for (auto it = first; it != pending.end(); ++it) ready.push_back(std::move(*it));
     pending.erase(first, pending.end());
     std::stable_sort(ready.begin(), ready.end(), [](const Pending& a, const Pending& b) { return a.at < b.at; });
-    for (const Pending& p : ready) call(p.ent, p.func);
+    for (const Pending& p : ready) deliver(p.ent, p.func, p.powerSource);
     for (auto& E : ents) {
         if (E.kind == Ent::Animpath && E.t >= 0 && !E.destroyed) animStep(E, dt);
         if (E.useCd > 0) E.useCd -= dt;
@@ -624,6 +666,20 @@ int World::usable(const float* eye, const float* fwd) const {
         bool upgradeMachine = kind.find("upgrade_machine") != std::string::npos;
         if ((E.kind != Ent::Button && !upgradeMachine) || E.destroyed || E.useCd > 0 || !E.active || E.locked || E.unusable) continue;
         float c[3] = {E.m[12] + E.m[8] * 1.3f, E.m[13] + E.m[9] * 1.3f, E.m[14] + E.m[10] * 1.3f};
+        if (upgradeMachine) {
+            // The interactable display sits in front of the cabinet, at upgrade_000.
+            bool behind=false;
+            for (int child : E.kids) if (ents[child].name=="upgrade_000") {
+                for (int j=0;j<3;j++) c[j]=ents[child].m[12+j];
+                // Look towards the cabinet even when already inside the display's curve.
+                float depth=0;
+                for (int j=0;j<3;j++) depth+=(eye[j]-c[j])*E.m[4+j];
+                behind=depth>1.f;
+                if (depth>-.35f) for (int j=0;j<3;j++) c[j]+=E.m[4+j]*(depth+.35f);
+                break;
+            }
+            if (behind) continue;
+        }
         float d[3] = {c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]};
         float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         if (l > bd) continue;

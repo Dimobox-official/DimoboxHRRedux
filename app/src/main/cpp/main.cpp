@@ -162,6 +162,7 @@ void main(){
 
 struct Touch { int id = -1; float x0 = 0, y0 = 0, x = 0, y = 0; };
 
+#include "terminal_surface.h"
 struct App {
     android_app* app = nullptr;
     EGLDisplay dpy = EGL_NO_DISPLAY; EGLSurface surf = EGL_NO_SURFACE; EGLContext ctx = EGL_NO_CONTEXT;
@@ -179,10 +180,11 @@ struct App {
     World world;                        // объекты уровня с именами и событиями (кнопки, ворота, триггеры, точки появления)
     int useEnt = -1;                    // кнопка рядом — значок «использовать»
     bool upgradeOpen = false;
+    TerminalSurface terminal;
     int upgradeSel = 0;
     std::string upgradeNotice;
     float upgradeNoticeUntil = 0;
-    struct StoryLine { std::string text, title, description, speaker, voice; int subtitleEnt = -1; };
+    struct StoryLine { std::string text, title, description, speaker, voice; int subtitleEnt = -1; bool hint = false; };
     std::deque<StoryLine> storyQueue;
     StoryLine story;
     float storyAge = 0.f, storyRemaining = 0.f;
@@ -244,9 +246,21 @@ static bool upgradeMachine(const App& a, int ent) {
     for (char& c : s) c = (char)tolower((unsigned char)c);
     return s.find("upgrade_machine") != std::string::npos;
 }
+static void releaseControls(App& a) {
+    a.kF = a.kB = a.kL = a.kR = a.kSprint = a.kJump = a.kFire = false;
+    a.jumpReq = a.dashReq = a.padSprint = false;
+    a.wheelAcc = 0.f;
+    a.stick.id = a.look.id = a.fireId = -1;
+    a.btnHeld = 0;
+}
 static void openTerminal(App& a) {
     if (!a.gameOk || !a.menuOk || !a.menu.uiFont().ok()) return;
+    releaseControls(a);
     a.upgradeOpen = true; a.upgradeSel = 0; a.upgradeNoticeUntil = 0;
+    a.game.terminalEnt=upgradeMachine(a,a.useEnt)?a.useEnt:-1;
+    a.terminal.openedAt=a.time;
+    a.terminal.mapped=false; a.terminal.lastSelection=0; a.terminal.selectionAt=a.time;
+    a.game.terminalAction=0;
     LOGI("terminal: open, xp=%.0f tiers=%d/%d/%d",a.game.xp,a.game.upgradeLevel[0],a.game.upgradeLevel[1],a.game.upgradeLevel[2]);
 }
 static void useInteract(App& a) {
@@ -258,13 +272,16 @@ static void buyUpgrade(App& a, int index) {
     if (index < 0 || index >= 3) return;
     const bool en = a.menu.flags.lang == 1;
     const bool first = !a.game.slotThreeAvailable();
+    a.terminal.clickedAt=a.time; a.game.terminalAction=1;
     if (a.game.purchaseUpgrade(index)) {
+        a.game.terminalAction=4;
         if (first) a.upgradeNotice = en ? "Upgrade installed. Slot 3 unlocked" : "Улучшение установлено. Слот 3 открыт";
         else a.upgradeNotice = en ? "Upgrade installed" : "Улучшение установлено";
     } else if (a.game.upgradeLevel[index] >= Game::upgradeMax)
         a.upgradeNotice = en ? "Maximum tier reached" : "Достигнут максимальный уровень";
     else a.upgradeNotice = std::string(en ? "Need another " : "Не хватает ") +
         std::to_string((int)ceilf(a.game.upgradeCost(index) - a.game.xp)) + " XP";
+    if (a.game.terminalAction!=4) a.game.terminalAction=2;
     a.upgradeNoticeUntil = a.time + 2.2f;
 }
 // кнопки: 0 — следующий уровень (слева вверху), 1 — прыжок, 2 — ходьба/полёт, 3 — бег (справа)
@@ -889,12 +906,20 @@ struct PropLoader {
             E.story = true;
             E.storyLook = has("script_lookat_message");
             E.storyKind = has("script_objective_add") ? 3 : has("script_objective_change") ? 4 : has("script_briefing") ? 2 : 1;
+            E.storyHint = E.storyLook ? F(e, ext0, "MessageType").str() == "hint" :
+                          E.storyKind == 2 ? F(e, ext0, "Hint").boolean(false) :
+                          has("script_player_message") && F(e, ext0, "IsHint").boolean(true);
             E.storyText = F(e, ext0, "Text").str();
             E.storyTitle = F(e, ext0, "ObjectiveTitle").str();
             E.storyDesc = F(e, ext0, "ObjectiveDescription").str();
             E.storyPortrait = F(e, ext0, "InfoPortrait").str();
             if (E.storyPortrait.empty()) E.storyPortrait = F(e, ext0, "Portrait").str();
             if (E.storyPortrait.empty()) E.storyPortrait = F(e, ext0, "BriefingPortrait").str();
+            if (E.storyLook || E.storyKind == 2) {
+                if (E.storyHint && E.storyPortrait != "prof") E.storyPortrait = "mech";
+                else if (E.storyPortrait.empty()) E.storyPortrait = "cln";
+            }
+            if (E.storyKind >= 3 && !F(e, ext0, "Briefing").boolean(E.storyKind == 3)) E.storyPortrait.clear();
             E.storyVoice = F(e, ext0, "VoiceOver").str();
             E.storyOnce = F(e, ext0, "MessageOnce").boolean(F(e, ext0, "ActivateOnlyOnce").boolean(true));
             E.hintId = (int)F(e, ext0, "HintId").num(-1);
@@ -1180,6 +1205,27 @@ struct PropLoader {
 #endif
             mesh.clear();
         }
+        // Keep the terminal RHM for collision and as fallback if the animated skin fails.
+        if (mesh.find("upgrade_machine") != std::string::npos) {
+            std::string base = lower(mesh);
+            if (base == "data/environment/upgrade_machine_01/upgrade_machine_01_a")
+                base = "data/items/upgrade_machine/upgrade_machine";
+            if (base == "data/environment/upgrade_machine_01/upgrade_machine_02")
+                base = "data/dlc1_items/upgrade_machine_02/upgrade_machine_02";
+            if ((base == "data/items/upgrade_machine/upgrade_machine" ||
+                 base == "data/dlc1_items/upgrade_machine_02/upgrade_machine_02") &&
+                a.A.has(base + ".rhs") && a.A.has(base + ".rhsm")) {
+                SkinPropInfo si;
+                si.terminal = true; si.base = base; si.ent = self; memcpy(si.m,world,64);
+                bool visible = F(e,ext,"Visible").boolean(true);
+                if (!a.A.resolveMesh(mesh).empty())
+                    si.staticInstance = a.level->addPropInstance(a.A,mesh,world,true,!visible);
+                skinProps.push_back(si);
+                W.ents[self].visible = visible;
+                W.ents[self].wantMesh = W.ents[self].mesh = true;
+                ++placed; mesh.clear();
+            }
+        }
         if (!mesh.empty() && a.A.resolveMesh(mesh).empty()) {   // скинированная модель без статической: рендер персонажей
             SqVal mt = ext.empty() ? e.get("Mesh") : F(e, ext, "Mesh");
             if (mt.isTable() && !mt.get("Skeleton").str().empty()) {
@@ -1205,7 +1251,7 @@ struct PropLoader {
                 if (!W.ents[pp].name.empty() && ctrlNames.count(W.ents[pp].name) && W.ents[pp].kind != Ent::Lift) ctrl = true;
             bool ref = !me.name.empty() && refNames.count(me.name);
             bool vis = F(e, ext, "Visible").boolean(true);
-            if (ctrl || ref || me.kind == Ent::Barrier || me.kind == Ent::Button || !vis) {
+            if (ctrl || ref || me.kind == Ent::Barrier || me.kind == Ent::Button || me.isCable() || !vis) {
                 // отдельный экземпляр: может пропасть или двигаться; движущиеся и силовые поля сталкиваются коробкой
                 int id = a.level->addPropInstance(a.A, mesh, world, !ctrl, !vis);   // барьеры — своими треугольниками (коробка по габаритам ворот tk_gate_03 — 36 м невидимой стены)
                 if (id >= 0) { W.ents[self].inst = id; if (ctrl) W.ents[self].box = -2; W.ents[self].visible = vis; placed++; W.ents[self].mesh = true; } else failed++;
@@ -1336,6 +1382,7 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
         size_t ls = lb == std::string::npos ? std::string::npos : lb + 12;
         size_t le = ls == std::string::npos ? std::string::npos : p.find('/', ls);
         if (a.menuOk && ls != std::string::npos && le != std::string::npos) a.menu.loadLevelText(p.substr(ls, le - ls));
+        if (a.hud.ok() && a.menuOk) a.hud.loadXray(a.A, a.menu.flags.lang);
         if (!a.level->begin(a.A, p)) { LOGI("level failed: %s", a.level->error.c_str()); return true; }
         return false;
     }
@@ -1374,7 +1421,7 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
         a.game.startLevel(a.spawns, a.pickups, a.drops);
         a.game.startMusic(a.A, a.combatMusic, a.ambientMusic, a.combatAfter);
         a.game.setPhysics(a.physObjs, *a.level);
-        a.game.setSkinProps(a.A, a.skinProps);
+        a.game.setSkinProps(a.A, a.skinProps, *a.level);
         a.game.initProjMeshes(a.A, *a.level);
         a.game.attachWorld(&a.world, a.level.get());
         a.world.start();
@@ -1602,6 +1649,7 @@ static bool initGL(App& a) {
     if (a.menuOk && !a.world.storyCall) a.world.storyCall = [&a](const Ent& E) {
         if (E.storyText.empty() && E.storyTitle.empty() && E.storyDesc.empty() && E.storyVoice.empty()) return;
         App::StoryLine line{E.storyText, E.storyTitle, E.storyDesc, E.storyPortrait, E.storyVoice};
+        line.hint = E.storyHint;
         if (E.chain.find("script_subtitle") != std::string::npos) line.subtitleEnt = (int)(&E - a.world.ents.data());
         if (a.storyQueue.size() < 32) a.storyQueue.push_back(std::move(line));
     };
@@ -1669,6 +1717,7 @@ static void termGL(App& a) {
     a.mixer.stopAll();
     if (a.menuOk) { a.menu.destroy(); a.menu.~Menu(); new (&a.menu) Menu(); a.menuOk = false; }
     if (a.fbo) { glDeleteFramebuffers(1, &a.fbo); glDeleteRenderbuffers(2, a.fbRb); a.fbo = 0; a.fbW = a.fbH = 0; }
+    a.terminal.release();
     a.releaseDepthTargets();
     for (GLuint& p:a.depthProg) { if (p) glDeleteProgram(p); p=0; }
     if (a.depthVao) glDeleteVertexArrays(1,&a.depthVao);
@@ -1698,8 +1747,8 @@ static void uiRect(App& a, float x, float y, float w, float h, float r, float g,
 // Coordinates are in panel heights, shared by drawing, hover and touch.
 struct TerminalLayout {
     float x, y, s;
-    TerminalLayout(float width, float height) {
-        s = std::min(height * .84f, width / 1.60f);
+    TerminalLayout(float width, float height, bool surface=false) {
+        s = surface ? height : std::min(height * .84f, width / 1.60f);
         x = (width - 1.48f * s) * .5f;
         y = (height - s) * .5f;
     }
@@ -1713,8 +1762,18 @@ struct TerminalLayout {
     }
 };
 
-static void drawTerminal(App& a) {
-    TerminalLayout panel(a.W, a.H);
+static int terminalHit(App& a,float x,float y) {
+    const float w=a.cardboard && !a.fboFail ? a.W*.5f : (float)a.W;
+    if (!a.terminal.mapped) return TerminalLayout(w,a.H).hit(x,y);
+    float u=0,v=0;
+    if (!a.terminal.pick(x*2/w-1,1-y*2/a.H,u,v)) return -1;
+    int item=TerminalLayout(1.5f,1.f,true).hit(u*1.5f,v);
+    if (item>=0 && item<3 && a.time-a.terminal.openedAt<.6f+item*.2f) return -1;
+    return item;
+}
+
+static void paintTerminal(App& a,bool surface) {
+    TerminalLayout panel(a.W, a.H,surface);
     Game& g = a.game;
     bool en = a.menu.flags.lang == 1;
     glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -1723,7 +1782,7 @@ static void drawTerminal(App& a) {
     auto rect = [&](float x, float y, float w, float h, float r, float green, float b) {
         uiRect(a,panel.x+x*panel.s,panel.y+y*panel.s,w*panel.s,h*panel.s,r,green,b,.96f,0);
     };
-    uiRect(a,0,0,(float)a.W,(float)a.H,.01f,.025f,.045f,.54f,0);
+    if (!surface) uiRect(a,0,0,(float)a.W,(float)a.H,.01f,.025f,.045f,.54f,0);
     rect(0,0,1.48f,1,.022f,.071f,.10f);
     rect(0,0,1.48f,.009f,.2f,.81f,1.f);
     rect(1.03f,.85f,.41f,.12f,.09f,.21f,.27f);
@@ -1731,7 +1790,11 @@ static void drawTerminal(App& a) {
         float y = panel.row(i);
         bool sel = i == a.upgradeSel;
         rect(.04f,y,1.4f,.153f,sel?.085f:.05f,sel?.25f:.135f,sel?.33f:.18f);
-        if (sel) rect(.04f,y,.009f,.153f,1,.55f,.13f);
+        if (sel) {
+            const float reveal=std::min(1.f,(a.time-a.terminal.selectionAt)*5.f);
+            rect(.04f,y,.009f,.153f,1,.55f,.13f);
+            rect(.04f,y+.149f,1.4f*reveal,.004f,.04f,.97f,.96f);
+        }
         for (int j=0; j<Game::upgradeMax; ++j) {
             bool bought = j < g.upgradeLevel[i];
             rect(.51f+j*.124f,y+.062f,.113f,.031f,bought?.2f:.04f,bought?.91f:.09f,bought?.73f:.12f);
@@ -1739,6 +1802,14 @@ static void drawTerminal(App& a) {
     }
     Font& font = a.menu.uiFont();
     const float matrix[16] = {2.f/a.W,0,0,0, 0,2.f/a.H,0,0, 0,0,-1,0, -1,-1,0,1};
+    for (int i=0;i<3;i++) {
+        const float y=a.H-panel.y-(panel.row(i)+.0765f)*panel.s;
+        const float x=panel.x+.11f*panel.s;
+        const float h=panel.s*(i==a.upgradeSel?.122f:.105f);
+        const std::string icon="upg_menu_icon_"+std::to_string(i);
+        a.hud.panelSprite(matrix,"upg_menu_ext_0a",x,y,.126f*panel.s,.05f,.75f,.72f,.42f,.13f*panel.s);
+        a.hud.panelSprite(matrix,icon.c_str(),x,y,h,.57f,1,1,.98f);
+    }
     auto label = [&](const std::string& str, float x, float y, float width, float h,
                      float r, float green, float b, int align = 0) {
         float px = h*panel.s;
@@ -1759,10 +1830,10 @@ static void drawTerminal(App& a) {
         bool full = level >= Game::upgradeMax;
         bool enough = g.xp >= g.upgradeCost(i);
         std::string title = i == 0 ? "1    CLN" : i == 1 ? "2    NRG" : (en?"3    Armor":"3    Броня");
-        label(title,.085f,y+.016f,.40f,.066f,.91f,.96f,1);
+        label(title,.19f,y+.016f,.30f,.066f,.91f,.96f,1);
         std::string detail = i < 2 ? std::string(en?"Modes  ":"Режимы  ")+std::to_string(g.availableModes(i))+" / 5" :
             std::string(en?"Capacity  ":"Вместимость  ")+std::to_string((int)g.maxArmor());
-        label(detail,.087f,y+.086f,.4f,.044f,.53f,.8f,.94f);
+        label(detail,.19f,y+.086f,.3f,.044f,.53f,.8f,.94f);
         std::string cost = full ? (en?"MAX":"МАКС.") : std::to_string(g.upgradeCost(i))+" XP";
         label(cost,1.393f,y+.043f,.33f,.066f,full||enough?.38f:1,full||enough?.94f:.65f,.56f,2);
     }
@@ -1778,6 +1849,28 @@ static void drawTerminal(App& a) {
 }
 
 // eye: Cardboard — рисуем в кадр одного глаза (FBO fbW x fbH) только панели на оружии и экранный HUD, без кнопок/крови
+static void drawTerminal(App& a) {
+    auto& screen=a.terminal;
+    if (a.upgradeSel!=screen.lastSelection) {
+        screen.lastSelection=a.upgradeSel; screen.selectionAt=a.time;
+        if (!a.game.terminalAction) a.game.terminalAction=3;
+    }
+    if (a.cardboard || !screen.prepare(a.A,a.renderScale<.7f || sizeof(void*)==4)) {
+        screen.mapped=false; paintTerminal(a,false); return;
+    }
+    GLint prior,viewport[4];
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING,&prior); glGetIntegerv(GL_VIEWPORT,viewport);
+    glBindFramebuffer(GL_FRAMEBUFFER,screen.fbo);
+    glViewport(0,0,screen.width,screen.height);
+    glClearColor(.01f,.04f,.06f,1); glClear(GL_COLOR_BUFFER_BIT);
+    const int w=a.W,h=a.H;
+    a.W=screen.width; a.H=screen.height;
+    paintTerminal(a,true);
+    a.W=w;a.H=h;
+    glBindFramebuffer(GL_FRAMEBUFFER,prior); glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+    screen.draw(a.time);
+}
+
 static void drawUI(App& a, float progress, bool eye = false) {
     glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(a.uiProg); glBindVertexArray(a.uiVao);
@@ -1787,7 +1880,7 @@ static void drawUI(App& a, float progress, bool eye = false) {
         uiRect(a, x, y, w, a.H * 0.02f, 0.2f, 0.2f, 0.22f, 1, 0);
         uiRect(a, x, y, w * progress, a.H * 0.02f, 1.0f, 0.48f, 0.1f, 1, 0);
     }
-    bool hud = a.gameOk && !a.fly && a.level && a.level->ready();
+    bool hud = a.gameOk && !a.fly && a.level && a.level->ready() && !a.upgradeOpen;
     if (hud) {
         Game& g = a.game;
         if (!eye) g.drawBlood(a.W, a.H, a.yaw);   // кровь на экране, как hud/blood_big + damage_indicator
@@ -1897,9 +1990,16 @@ static void drawUI(App& a, float progress, bool eye = false) {
     }
 #endif
     if (a.upgradeOpen && a.menuOk && a.menu.uiFont().ok()) drawTerminal(a);
+#ifdef HR_PC
+    if (a.hud.storyPreview && a.menuOk && a.menu.uiFont().ok()) {
+        a.hud.drawStory(a.W,a.H,a.menu,"level2_m1","level2_o1_d1","cln2",1.15f,6.f,false,false);
+        a.hud.drawStory(a.W,a.H,a.menu,"","level2_h14","mech",1.15f,4.f,false,true,true);
+        a.hud.drawUse(a.W,a.H,a.menu,a.W*.5f,a.H*.6f,a.time);
+    } else
+#endif
     if (!a.inMenu && !a.loadPending && !a.upgradeOpen && a.menuOk && a.storyRemaining > 0.f) {
         a.hud.drawStory(a.W, a.H, a.menu, a.story.title, a.story.description.empty() ? a.story.text : a.story.description,
-                        a.story.speaker, a.storyAge, a.storyRemaining, a.story.subtitleEnt >= 0);
+                        a.story.speaker, a.storyAge, a.storyRemaining, a.story.subtitleEnt >= 0, a.story.hint);
     }
     glBindVertexArray(0); glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
 }
@@ -1943,16 +2043,22 @@ static void padPoll(App& a, float dt) {
         return;
     }
     a.padDir = 0;
-    const float DZ = 0.2f;
+    const float DZ = std::min(.45f,a.menu.controls.deadZone + .05f);
     float l = sqrtf(p.lx * p.lx + p.ly * p.ly);
     if (l > DZ) { float k = std::min(1.f, (l - DZ) / (1 - DZ)) / l; a.padSx = p.lx * k; a.padSy = p.ly * k; }
-    if (pr & PAD_LS) a.padSprint = true;
-    if (l < 0.3f) a.padSprint = false;
+    if (a.menu.controls.sprint == 2) a.padSprint = true;
+    else if (a.menu.controls.sprint == 1) {
+        if (pr & PAD_LS) a.padSprint = !a.padSprint;
+    } else {
+        if (pr & PAD_LS) a.padSprint = true;
+        if (l < .3f) a.padSprint = false;
+    }
     if (pr & PAD_DOWN) toggleNoclip(a);   // крестовина вниз — ноклип (в полёте A — вверх, B — вниз)
     float r = sqrtf(p.rx * p.rx + p.ry * p.ry);
-    if (r > 0.15f) {   // обзор: квадратичная кривая, до ~3.2 рад/с по горизонтали
-        float m = std::min(1.f, (r - 0.15f) / 0.85f), k = m * m / r * a.menu.flags.sens * dt;
-        a.yaw -= p.rx * k * 3.2f; a.pitch -= p.ry * k * 2.2f;
+    const float lookDZ = a.menu.controls.deadZone;
+    if (r > lookDZ) {
+        float m = std::min(1.f, (r - lookDZ) / (1.f - lookDZ)), k = m * m / r * a.menu.flags.sens * dt;
+        a.yaw -= p.rx * k * 3.2f; a.pitch -= p.ry * k * 2.2f * a.menu.controls.yFactor();
         a.pitch = std::max(-1.5f, std::min(1.5f, a.pitch));
     }
     a.padFire = tr;
@@ -2298,8 +2404,14 @@ static void frame(App& a) {
     float rawDt = std::chrono::duration<float>(now - a.last).count();
 
     float dt = std::min(0.1f, rawDt);
+#ifdef HR_PC
+    const bool testPower = getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"power");
+    const bool testTerminal = getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"terminal");
+    if (testPower || testTerminal) dt = 1.f/30.f;
+#endif
     a.last = now;
     a.time += dt;
+    if (!a.upgradeOpen) a.game.terminalEnt=-1;
     if (!a.inMenu && !a.loadPending && a.level && a.menuOk) {
         if (a.storyRemaining > 0.f) {
             a.storyAge += dt;
@@ -2471,7 +2583,7 @@ static void frame(App& a) {
         int mb = gMouseBtn.load();
         if (want) {
             float k = 0.0022f * a.menu.flags.sens;
-            a.yaw -= mdx * k; a.pitch -= mdy * k;
+            a.yaw -= mdx * k; a.pitch -= mdy * k * a.menu.controls.yFactor();
             a.pitch = std::max(-1.5f, std::min(1.5f, a.pitch));
             if ((mb & 2) && !(a.mBtnPrev & 2)) a.dashReq = true;           // ПКМ — рывок
             if ((mb & 4) && !(a.mBtnPrev & 4) && a.gameOk) a.game.cycleWeapon();   // колёсико-кнопка — CLN/NRG/катана
@@ -2496,11 +2608,12 @@ static void frame(App& a) {
     }
     if (a.kF || a.kB || a.kL || a.kR) {
         sx = (a.kR ? 1.f : 0.f) - (a.kL ? 1.f : 0.f); sy = (a.kB ? 1.f : 0.f) - (a.kF ? 1.f : 0.f);
-        wantSprint = a.kSprint && a.kF;
+        wantSprint = (a.menu.controls.sprint == 2 || a.kSprint) && a.kF;
     } else if (a.stick.id < 0 && (a.padSx != 0 || a.padSy != 0)) {
         sx = a.padSx; sy = a.padSy;
         wantSprint = a.padSprint && sy < -0.5f;
     }
+    if (a.menu.controls.sprint == 2 && sy < -.5f) wantSprint = true;
     if (a.upgradeOpen) { sx = sy = 0; wantSprint = false; a.dashReq = false; }
     if (a.fly) {
         for (int k = 0; k < 3; k++) a.cam[k] += (fwd[k] * -sy + right[k] * sx) * speed;
@@ -2654,6 +2767,37 @@ static void frame(App& a) {
                 mul(Rz, V, T); memcpy(V, T, 64);
             }
         }
+        if (a.upgradeOpen && !a.cardboard) {
+            const float aspect=(float)a.W/a.H;
+            const float dist=std::max(1.95f,.77f+1.40f/std::max(.45f,aspect));
+            const float zoom=std::min(1.f,(a.time-a.terminal.openedAt)*2.8f);
+            const float ease=zoom*zoom*(3.f-2.f*zoom);
+            float model[16]={-1.6f,0,0,0,0,-1.6f,0,0,0,0,1.6f,0,0,0,0,1};
+            if (a.game.terminalEnt>=0 && a.game.terminalEnt<(int)a.world.ents.size()) {
+                const Ent& station=a.world.ents[a.game.terminalEnt];
+                float local[16]; memcpy(local,model,sizeof local);
+                local[13]=-1.5f; local[14]=1.75098f;
+                mul(station.m,local,model);
+                for (int kid : station.kids) if (a.world.ents[kid].name=="upgrade_000")
+                    memcpy(model+12,a.world.ents[kid].m+12,3*sizeof(float));
+                float direction[3]{};
+                for (int j=0;j<3;j++) {
+                    float target=model[12+j]-station.m[4+j]*dist;
+                    a.cam[j]+=(target-a.cam[j])*ease;
+                    direction[j]=viewF[j]*(1.f-ease)+station.m[4+j]*ease;
+                }
+                float norm=std::max(.001f,sqrtf(direction[0]*direction[0]+direction[1]*direction[1]+direction[2]*direction[2]));
+                for (int j=0;j<3;j++) viewF[j]=direction[j]/norm;
+                perspective(1.04719755f,aspect,.075f,1500.f,P);
+                lookDir(a.cam,viewF,V);
+                float pv[16]; mul(P,V,pv); mul(pv,model,a.terminal.transform);
+            } else {
+                // Portable access away from a station uses the same surface in view space.
+                float projection[16]; perspective(1.04719755f,aspect,.075f,100.f,projection);
+                float portable[16]={-1.6f,0,0,0,0,0,1.6f,0,0,1.6f,0,0,0,0,-dist-.17f*(1.f-ease),1};
+                mul(projection,portable,a.terminal.transform);
+            }
+        }
         mul(P, V, VP);
         frustum(VP, pl);
         int drawn, tris;
@@ -2727,7 +2871,7 @@ static void frame(App& a) {
             }
             a.game.gunFov = a.menu.flags.gunFov;
             // Cardboard: кадр глаза потом выводится в половину ширины — пропорции как у карты, иначе оружие сплющено
-            if (!a.fly) a.game.drawWeapon(a.A, a.cardboard ? a.W * 0.5f / a.H : (float)a.W / a.H, a.cam, viewF, a.level->fogColor);
+            if (!a.fly && !a.upgradeOpen) a.game.drawWeapon(a.A, a.cardboard ? a.W * 0.5f / a.H : (float)a.W / a.H, a.cam, viewF, a.level->fogColor);
         }
         memcpy(a.cam, camBase, 12);   // смещение камеры приземления — только для кадра
         a.fpsT += rawDt; a.fpsN++;
@@ -2751,9 +2895,23 @@ static void frame(App& a) {
         static int frames = 0;
         if (frames == 0) {
             const char* ui = getenv("HR_TEST_UI");
-            if (ui && !strcmp(ui,"terminal")) openTerminal(a);
+            if (testPower) a.game.testCircuits(*a.level,true);
+            if (testTerminal) {
+                for (const auto& skin : a.skinProps) if (skin.terminal) {a.useEnt=skin.ent;break;}
+                openTerminal(a);
+            }
+            else if (ui && !strcmp(ui,"story") && !strcmp(getenv("HR_SMOKE"),"1") && a.menuOk) {
+                a.menu.loadLevelText("level2");
+                a.hud.storyPreview = true;
+                LOGI("smoke: story level2_m1 + level2_h14, cln2=%d mech=%d",
+                     a.hud.has("frame_anim_cln2_0"), a.hud.has("frame_anim_mech_0"));
+            }
         }
-        if (++frames == 12) {
+        if (testTerminal && frames==36) a.upgradeSel=1;
+        if (++frames == (testPower ? 45 : testTerminal ? 65 : 12)) {
+            if (testTerminal) LOGI("terminal pick: center=%d mapped=%d ent=%d",
+                terminalHit(a,a.W*.5f,a.H*.5f),a.terminal.mapped,a.game.terminalEnt);
+            if (testPower) a.game.testCircuits(*a.level,false);
             LOGI("smoke: game ready, %d frames, GL=%x, scale=%.2f", frames, glGetError(), a.renderScale);
             ANativeActivity_finish(a.app->activity);
         }
@@ -2766,7 +2924,7 @@ static void frame(App& a) {
 static void pauseToMenu(App& a) {
     if (a.gameOk) a.game.stopSounds();
     a.mixer.holdAll(true);
-    a.inMenu = true; a.fireId = -1; a.stick.id = -1; a.look.id = -1; a.btnHeld = 0;
+    a.inMenu = true; releaseControls(a);
     a.menu.enter(a.level && a.level->ready() && a.gameOk);
 }
 
@@ -2825,6 +2983,7 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
         if (kc == AKEYCODE_VOLUME_UP || kc == AKEYCODE_VOLUME_DOWN || kc == AKEYCODE_VOLUME_MUTE || kc == AKEYCODE_POWER) return 0;
         if (a.introIdx >= 0 || a.load.active()) { if (first) a.load.tap(); return 1; }
         if (a.inMenu && a.menuOk) {   // меню: стрелки/WS, Enter/Пробел, Esc/Backspace — назад
+            if (a.menu.captureKey(kc,first)) return 1;
             if (dn) switch (kc) {
             case AKEYCODE_DPAD_UP: case AKEYCODE_W: a.menu.key(1); break;
             case AKEYCODE_DPAD_DOWN: case AKEYCODE_S: case AKEYCODE_TAB: a.menu.key(2); break;
@@ -2835,9 +2994,10 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
             }
             return 1;
         }
+        const int mapped = a.menu.controls.gameKey(kc);
         if (a.upgradeOpen) {
             if (first) {
-                if (kc == AKEYCODE_ESCAPE || kc == AKEYCODE_BACK || kc == AKEYCODE_U) a.upgradeOpen = false;
+                if (kc == AKEYCODE_ESCAPE || kc == AKEYCODE_BACK || mapped == AKEYCODE_U) a.upgradeOpen = false;
                 else if (kc == AKEYCODE_DPAD_UP || kc == AKEYCODE_W) a.upgradeSel = (a.upgradeSel + 2) % 3;
                 else if (kc == AKEYCODE_DPAD_DOWN || kc == AKEYCODE_S) a.upgradeSel = (a.upgradeSel + 1) % 3;
                 else if (kc == AKEYCODE_ENTER || kc == AKEYCODE_SPACE) buyUpgrade(a, a.upgradeSel);
@@ -2845,12 +3005,15 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
             }
             return 1;
         }
-        switch (kc) {
+        switch (mapped) {
         case AKEYCODE_W: case AKEYCODE_DPAD_UP: a.kF = dn; break;
         case AKEYCODE_S: case AKEYCODE_DPAD_DOWN: a.kB = dn; break;
         case AKEYCODE_A: case AKEYCODE_DPAD_LEFT: a.kL = dn; break;
         case AKEYCODE_D: case AKEYCODE_DPAD_RIGHT: a.kR = dn; break;
-        case AKEYCODE_SHIFT_LEFT: case AKEYCODE_SHIFT_RIGHT: a.kSprint = dn; break;
+        case AKEYCODE_SHIFT_LEFT: case AKEYCODE_SHIFT_RIGHT:
+            if (a.menu.controls.sprint==1) { if (first) a.kSprint = !a.kSprint; }
+            else a.kSprint = dn;
+            break;
         case AKEYCODE_SPACE: a.kJump = dn; if (first) a.jumpReq = true; break;
         case AKEYCODE_CTRL_LEFT: case AKEYCODE_CTRL_RIGHT: case AKEYCODE_ALT_LEFT: case AKEYCODE_C: if (first) a.dashReq = true; break;
         case AKEYCODE_E: case AKEYCODE_F: if (first && a.useEnt >= 0) useInteract(a); break;
@@ -2885,8 +3048,7 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
             || c0 == AMOTION_EVENT_ACTION_HOVER_ENTER || c0 == AMOTION_EVENT_ACTION_HOVER_EXIT)) {
             if (c0 == AMOTION_EVENT_ACTION_HOVER_MOVE && a.inMenu && a.menuOk) a.menu.hover(cbMenuX(a, AMotionEvent_getX(ev, 0)), AMotionEvent_getY(ev, 0));
             else if (c0 == AMOTION_EVENT_ACTION_HOVER_MOVE && a.upgradeOpen) {
-                TerminalLayout p(a.cardboard && !a.fboFail ? a.W*.5f : (float)a.W,a.H);
-                int idx = p.hit(cbMenuX(a,AMotionEvent_getX(ev,0)),AMotionEvent_getY(ev,0));
+                int idx = terminalHit(a,cbMenuX(a,AMotionEvent_getX(ev,0)),AMotionEvent_getY(ev,0));
                 if (idx >= 0 && idx < 3) a.upgradeSel = idx;
             }
             return 1;
@@ -2901,8 +3063,7 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
         if (a.inMenu && a.menuOk) { a.menu.tap(cbMenuX(a, x), y); return 1; }
         if (a.load.active()) { a.load.tap(); return 1; }
         if (a.upgradeOpen) {
-            TerminalLayout p(a.cardboard && !a.fboFail ? a.W*.5f : (float)a.W,a.H);
-            int idx = p.hit(cbMenuX(a,x),y);
+            int idx = terminalHit(a,cbMenuX(a,x),y);
             if (idx >= 0 && idx < 3) {
                 a.upgradeSel = idx; buyUpgrade(a, idx);
             } else if (idx == 3) a.upgradeOpen = false;
@@ -2934,7 +3095,7 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
             if (id == a.stick.id) { a.stick.x = x; a.stick.y = y; }
             if (id == a.look.id) {
                 float k = 3.0f / a.H * a.menu.flags.sens;
-                a.yaw -= (x - a.look.x) * k; a.pitch -= (y - a.look.y) * k;
+                a.yaw -= (x - a.look.x) * k; a.pitch -= (y - a.look.y) * k * a.menu.controls.yFactor();
                 a.pitch = std::max(-1.5f, std::min(1.5f, a.pitch));
                 a.look.x = x; a.look.y = y;
             }
@@ -2953,7 +3114,8 @@ static void onCmd(android_app* app, int32_t cmd) {
     App& a = *(App*)app->userData;
     if (cmd == APP_CMD_INIT_WINDOW && app->window) initGL(a);
     else if (cmd == APP_CMD_TERM_WINDOW) termGL(a);
-    else if (cmd == APP_CMD_PAUSE) { if (a.gameOk) a.game.stopSounds(); a.mixer.pause(true); }
+    else if (cmd == APP_CMD_PAUSE) { releaseControls(a); if (a.gameOk) a.game.stopSounds(); a.mixer.pause(true); }
+    else if (cmd == APP_CMD_LOST_FOCUS) releaseControls(a);
     else if (cmd == APP_CMD_RESUME) a.mixer.pause(false);
 }
 

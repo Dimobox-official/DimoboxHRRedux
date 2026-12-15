@@ -4,6 +4,7 @@
 // localisation_unicode/ru/original/ui.uni. Звуки: gui_sfx / gui_sfx_comp (FSB5), menu_machine (FSB4). Автор: dimobox
 #pragma once
 #include <functional>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <thread>
@@ -87,8 +88,21 @@ struct DebugFlags { bool god = false, infAmmo = false, noEnemies = false; float 
                      }
                      float cbIpd = 69.f, cbLens = 0.3f, cbFov = 90.f; };   // Cardboard: расстояние между линзами (мм), сила коррекции линз, обзор   // cardboard — VR-режим телефона (очки Cardboard)
 
+struct ControlSettings {
+    ControlSettings();
+    std::array<int,10> keys;
+    float vertical = 1.f, deadZone = .15f;
+    int sprint = 0; // 0 hold, 1 toggle, 2 automatic
+    bool invert = false;
+    float yFactor() const { return invert ? -vertical : vertical; }
+    int gameKey(int physical) const;
+    std::string keyName(int action) const;
+};
+
 class Menu {
 public:
+    ControlSettings controls;
+    bool captureKey(int code, bool first);
     bool init(const Archives& A, Mixer* mixer, Hud* hud, const std::vector<std::string>& levels);
     void destroy();
     void enter(bool canResume = false); // вернуться в меню (из игры); canResume — уровень на паузе, «Продолжить игру» доступно
@@ -122,6 +136,8 @@ public:
     int vpW = 0;
     bool head = false; float headYaw = 0, headPitch = 0, headFov = 0;   // Cardboard: поворот головы (гироскоп) и обзор вокруг камеры меню   // Cardboard: ширина области вывода (буфер глаза шире раскладки W) — 0 — как W   // после 3D-сцены, до окна меню (постобработка)
 private:
+    int binding = -1;
+    bool invalidKey = false;
     void saveCfg();
     std::string T(const char* ru, const char* en) const { return flags.lang ? en : ru; }
     struct Item { std::string text; int id; bool enabled = true; bool half = false;

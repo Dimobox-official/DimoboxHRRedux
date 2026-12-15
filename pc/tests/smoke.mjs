@@ -32,7 +32,19 @@ for(const [i,map] of maps.entries()){
    if(objects!==Number(audit[1]) || objects!==lines[0].entities || !lines[0].map.includes('/'+map+'/')) throw Error(map+' JSONL mismatch')
  }
  const result={map,preset,seconds:Math.round((Date.now()-start)/100)/10,exit,objects,ms:+audit?.[3],status:s.match(/^smoke:.+$/m)?.[0],audit:s.match(/^audit: кнопок.+$/m)?.[0],shaders:s.match(/^(shader:|link:|.*FBO не готов).+$/gm)||[],paths:s.match(/^audit: рёбер.+$/m)?.[0]}
+ result.status=s.match(/^smoke: game ready,.+$/m)?.[0]
  result.ok=!!(exit===0&&objects&&result.status?.includes('GL=0,')&&!result.shaders.length)
+ if(process.env.HR_TEST_UI==='power'&&map==='level2'){
+   result.circuits=s.match(/^circuit test:.+$/m)?.[0]
+   result.ok=result.ok&&result.circuits==='circuit test: motors=7 gates=7 fields=4 rays=12 wires=2 faults=0'
+ }
+ if(process.env.HR_TEST_UI==='terminal'&&map==='level2'){
+   result.screen=s.match(/^terminal pick:.+$/m)?.[0]
+   result.ok=result.ok&&result.screen?.includes('center=1 mapped=1')&&s.includes('clips=7/7')&&s.includes('anim=option_3')&&s.includes('terminal mesh: 560 triangles')
+ }
+ if(process.env.HR_TEST_UI==='story'&&map==='level2'){
+   result.ok=result.ok&&s.includes('cln2=1 mech=1')
+ }
  result.arch=x86?'x86':'x64'
  result.textures=s.match(/^texture quality: .*$/mg)?.at(-1)
  result.graphics=s.match(/^контекст: .+$/m)?.[0]

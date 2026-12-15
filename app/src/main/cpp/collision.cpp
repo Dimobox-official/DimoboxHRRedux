@@ -16,6 +16,36 @@ void Collision::clear() {
     curOwner = curTag = lastBox = lastOwner = lastTag = -1;
 }
 
+bool Collision::alignStairRamp(float* m, const float* mn, const float* mx) const {
+    // У части blocker_poch вращение задано в обратном направлении. В mid1
+    // такой пандус пересекает лестницу поперёк. Сравниваем обе ориентации
+    // с коллизией под всей площадью пандуса до добавления его в мир.
+    if (!nx || mx[2] - mn[2] > 0.3f || m[10] < 0.65f || m[10] > 0.97f) return false;
+    for (int i = 0; i < 3; ++i)
+        if (fabsf(dot3(m+4*i, m+4*i) - 1.f) > 0.002f) return false;
+    float alt[16]; memcpy(alt, m, sizeof(alt));
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) alt[4*i+j] = m[4*j+i];
+    auto score = [&](const float* a) {
+        int hits = 0;
+        const float down[3] = {0, 0, -1};
+        for (int i = 0; i < 7; ++i) for (int j = 0; j < 3; ++j) {
+            float x = mn[0] + (mx[0]-mn[0]) * ((i+0.5f)/7.f);
+            float y = mn[1] + (mx[1]-mn[1]) * ((j+0.5f)/3.f);
+            float o[3], t;
+            for (int k = 0; k < 3; ++k)
+                o[k] = a[12+k] + x*a[k] + y*a[4+k] + mx[2]*a[8+k];
+            o[2] += 0.18f;
+            if (rayStatic(o, down, 0.52f, t) && hitN[2] > 0.7f) ++hits;
+        }
+        return hits;
+    };
+    const int corrected = score(alt);
+    if (corrected < 13 || corrected < score(m) + 6) return false;
+    memcpy(m, alt, sizeof(alt));
+    return true;
+}
+
 int Collision::addBox(const float* m, const float* mn, const float* mx) {
     Box b{};
     for (int k = 0; k < 3; k++) { b.lc[k] = (mn[k] + mx[k]) * 0.5f; b.le[k] = std::max(0.02f, (mx[k] - mn[k]) * 0.5f); }

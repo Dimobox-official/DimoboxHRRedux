@@ -1434,6 +1434,7 @@ void Level::draw(const float* viewProj, const float* camPos, const float planes[
                 if (s.mat != cur) {
                     cur = s.mat;
                     bindMat(mt);
+                    if (!in.powered) glUniform4f(uEm, 0, 0, 0, 0);
                     glUniform1f(uAlpha, mt.alphaRef);
                     glUniform1f(uBlendA, mt.blend ? (mt.decal ? 1.f : 0.45f) : 0.f);
                     if (mt.decal) { glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(-1.f, -4.f); } else glDisable(GL_POLYGON_OFFSET_FILL);

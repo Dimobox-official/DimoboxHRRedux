@@ -9,6 +9,64 @@
 #include <cstring>
 #include <android/log.h>
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "HRMobile", __VA_ARGS__)
+#ifdef HR_PC
+#include <android_native_app_glue.h>
+#else
+#include <android/keycodes.h>
+#endif
+
+namespace {
+using Keys = std::array<int,10>;
+constexpr Keys layouts[] = {
+    {AKEYCODE_W,AKEYCODE_S,AKEYCODE_A,AKEYCODE_D,AKEYCODE_SPACE,AKEYCODE_SHIFT_LEFT,AKEYCODE_CTRL_LEFT,AKEYCODE_E,AKEYCODE_G,AKEYCODE_U},
+    {AKEYCODE_E,AKEYCODE_D,AKEYCODE_S,AKEYCODE_F,AKEYCODE_SPACE,AKEYCODE_SHIFT_LEFT,AKEYCODE_CTRL_LEFT,AKEYCODE_R,AKEYCODE_G,AKEYCODE_U},
+    {AKEYCODE_I,AKEYCODE_K,AKEYCODE_J,AKEYCODE_L,AKEYCODE_SPACE,AKEYCODE_SHIFT_LEFT,AKEYCODE_CTRL_LEFT,AKEYCODE_O,AKEYCODE_H,AKEYCODE_U}
+};
+int normalizedKey(int key) {
+    if (key == AKEYCODE_SHIFT_RIGHT) return AKEYCODE_SHIFT_LEFT;
+    if (key == AKEYCODE_CTRL_RIGHT) return AKEYCODE_CTRL_LEFT;
+    return key;
+}
+bool assignable(int key) {
+    if (key == AKEYCODE_SHIFT_LEFT || key == AKEYCODE_CTRL_LEFT || key == AKEYCODE_SPACE) return true;
+    return key >= AKEYCODE_A && key <= AKEYCODE_Z && key != AKEYCODE_Q && key != AKEYCODE_X && key != AKEYCODE_Z && key != AKEYCODE_V;
+}
+}
+ControlSettings::ControlSettings() : keys(layouts[0]) {}
+std::string ControlSettings::keyName(int action) const {
+    int code = keys.at(action);
+    if (code == AKEYCODE_SHIFT_LEFT) return "Shift";
+    if (code == AKEYCODE_CTRL_LEFT) return "Ctrl";
+    if (code == AKEYCODE_SPACE) return "Space";
+    return std::string(1, char('A' + code - AKEYCODE_A));
+}
+int ControlSettings::gameKey(int physical) const {
+    const int key = normalizedKey(physical);
+    if (!assignable(key)) return key;
+    for (size_t i = 0; i < keys.size(); ++i) if (keys[i] == key) return layouts[0][i];
+    // Preserve old shortcuts only while their original binding is in use.
+    if (key == AKEYCODE_F && keys[7] == AKEYCODE_E) return AKEYCODE_E;
+    if (key == AKEYCODE_C && keys[6] == AKEYCODE_CTRL_LEFT) return AKEYCODE_CTRL_LEFT;
+    return 0;
+}
+bool Menu::captureKey(int code, bool first) {
+    if (binding < 0) return false;
+    if (!first) return true;
+    code = normalizedKey(code);
+    if (code != AKEYCODE_ESCAPE && code != AKEYCODE_BACK) {
+        if (!assignable(code)) { invalidKey = true; refresh(); return true; }
+        auto& keys = controls.keys;
+        const auto other = std::find(keys.begin(),keys.end(),code);
+        if (other != keys.end()) std::swap(*other,keys[binding]);
+        else keys[binding] = code;
+        LOGI("controls: action=%d key=%d",binding,code);
+        saveCfg();
+    }
+    invalidKey = false; binding = -1;
+    refresh(); hotT = 1e6f;
+    return true;
+}
+
 
 static float frand() { return (float)rand() / (float)RAND_MAX; }
 static void mmul(const float* a, const float* b, float* r) {
@@ -92,6 +150,9 @@ void Menu::saveCfg() {
                 flags.cameraBob, flags.cameraRoll, flags.cameraShake, flags.cameraSpeedFov);
         fprintf(f, "%d %d %d %d\n", flags.texUpscale, flags.vsync, flags.aniso, flags.fpsLimit);
         fprintf(f, "%d\n", flags.lowCostWet);
+        fprintf(f, "controls1 %.3f %.3f %d %d",controls.vertical,controls.deadZone,controls.sprint,(int)controls.invert);
+        for (int code : controls.keys) fprintf(f, " %d",code);
+        fprintf(f, "\n");
         fclose(f); }
 }
 
@@ -149,8 +210,18 @@ bool Menu::init(const Archives& A, Mixer* mixer, Hud* h, const std::vector<std::
       if (n >= 12) { flags.rscale = std::max(0.5f, std::min(1.f, rs)); flags.bloom = bl != 0; flags.dist = std::max(0, std::min(2, ds)); flags.dlights = dl != 0; flags.fx = fx ? 1 : 0; flags.flares = fl != 0; }
       if (n >= 6) flags.nmaps = nm != 0;
       if (n >= 5) flags.vibro = vb != 0;
-      if (n >= 2) { flags.lang = l ? 1 : 0; flags.sens = se; }
+      if (n >= 2) { flags.lang = l ? 1 : 0; flags.sens = std::max(.1f,std::min(4.f,se)); }
       if (n >= 4) { flags.fov = std::max(55.f, std::min(110.f, fv)); flags.gunFov = std::max(40.f, std::min(90.f, gf)); }
+      // beta36 and older profiles end before this optional record.
+      ControlSettings read;
+      int inv = 0;
+      bool valid = fscanf(f," controls1 %f %f %d %d",&read.vertical,&read.deadZone,&read.sprint,&inv)==4 &&
+          read.vertical>=.25f && read.vertical<=2.f && read.deadZone>=.05f && read.deadZone<=.4f &&
+          read.sprint>=0 && read.sprint<=2 && (inv==0 || inv==1);
+      for (auto it=read.keys.begin(); valid && it!=read.keys.end(); ++it) {
+          valid = fscanf(f,"%d",&*it)==1 && assignable(*it) && std::find(read.keys.begin(),it,*it)==it;
+      }
+      if (valid) { read.invert = inv != 0; controls = read; }
       fclose(f); }
 #ifdef HR_PC
     if (const char* p = getenv("HR_PRESET")) {
@@ -332,7 +403,9 @@ bool Menu::init(const Archives& A, Mixer* mixer, Hud* h, const std::vector<std::
 // ползунки: id -> (мин, макс, шаг)
 static bool optRange(int id, float& lo, float& hi, float& st) {
     switch (id) {
-    case 20: lo = 0.4f; hi = 2.0f; st = 0.2f; return true;
+    case 20: lo = 0.1f; hi = 4.0f; st = 0.1f; return true;
+    case 58: lo = .25f; hi = 2.f; st = .05f; return true;
+    case 59: lo = .05f; hi = .4f; st = .01f; return true;
     case 22: lo = 55; hi = 110; st = 5; return true;
     case 23: lo = 40; hi = 90; st = 5; return true;
     case 30: lo = 0.5f; hi = 1.0f; st = 0.1f; return true;
@@ -370,14 +443,17 @@ static float* optPtr(DebugFlags& f, int id) {
 }
 float Menu::optGet(int id) const {
     float lo, hi, st; if (!optRange(id, lo, hi, st)) return 0;
-    float v = id == 32 ? (float)flags.dist : *optPtr(const_cast<DebugFlags&>(flags), id);
+    float v = id == 58 ? controls.vertical : id == 59 ? controls.deadZone :
+        id == 32 ? (float)flags.dist : *optPtr(const_cast<DebugFlags&>(flags), id);
     return std::max(0.f, std::min(1.f, (v - lo) / (hi - lo)));
 }
 void Menu::optSet(int id, float v01) {
     float lo, hi, st; if (!optRange(id, lo, hi, st)) return;
     float v = lo + std::max(0.f, std::min(1.f, v01)) * (hi - lo);
     v = lo + roundf((v - lo) / st) * st;
-    if (id == 32) flags.dist = (int)(v + 0.5f); else *optPtr(flags, id) = v;
+    if (id == 58) controls.vertical = v;
+    else if (id == 59) controls.deadZone = v;
+    else if (id == 32) flags.dist = (int)(v + 0.5f); else *optPtr(flags, id) = v;
     int keep = page; buildPages(); page = keep;
     saveCfg();
 }
@@ -412,7 +488,7 @@ void Menu::buildPages() {
     auto CB = [&](const std::string& l, int id, bool v) { Item it{l, id}; it.kind = 2; it.val = v ? 1.f : 0.f; return it; };
     auto CH = [&](const std::string& l, int id, const std::string& v) { Item it{l, id}; it.kind = 3; it.vtext = v; return it; };
     Page o; o.title = str("UI_menu_options", en ? "Options" : "Настройка"); o.large = true;
-    o.items = {SL(en ? "Sensitivity" : "Чувствительность", 20, "%.1f", flags.sens), SL(en ? "Camera FOV" : "Обзор камеры", 22, "%.0f", flags.fov),
+    o.items = {{T("Управление","Controls"),82}, SL(en ? "Camera FOV" : "Обзор камеры", 22, "%.0f", flags.fov),
                SL(en ? "Weapon FOV" : "Обзор оружия", 23, "%.0f", flags.gunFov), CB(T("Вибрация", "Vibration"), 24, flags.vibro),
                CH(T("Язык", "Language"), 21, T("Русский", "English")), {T("Графика", "Graphics"), 7},
                {T("Движение камеры", "Camera motion"), 17}, {"VR (Cardboard)", 9}, {back, 0}};
@@ -513,11 +589,61 @@ void Menu::buildPages() {
         CB(T("Бессмертие", "God mode"),10,flags.god),
         CB(T("Бесконечная энергия", "Infinite ammo"),11,flags.infAmmo),
         CB(T("Без врагов при загрузке", "No enemies on load"),12,flags.noEnemies),
-        {T("U  /  Терминал улучшений", "U  /  Upgrade terminal"),-1,false},
+        {controls.keyName(9)+T("  /  Терминал улучшений", "  /  Upgrade terminal"),-1,false},
         {T("Первое улучшение открывает слот 3", "First upgrade opens slot 3"),-1,false},
         {T("Чит не меняет покупки и XP", "Unlocking keeps purchases and XP"),-1,false},
         {back,0}};
     pages.push_back(cheats);
+    // Pages 15–18. IDs 90–99 refer to the same ten actions as ControlSettings.
+    int layout = 3;
+    for (int i=0;i<3;i++) if (controls.keys==layouts[i]) layout = i;
+    const char* names[] = {"WASD","ESDF","IJKL",en?"Custom":"Своя"};
+    const char* runs[] = {en?"Hold":"Держать",en?"Toggle":"Нажать",en?"Auto":"Авто"};
+    Page input; input.title = T("Управление","Controls"); input.large = true;
+    input.items = {
+        CH(T("Раскладка","Layout"),88,names[layout]),
+        {T("Клавиши движения","Movement keys"),83},
+        {T("Клавиши действий","Action keys"),84},
+        SL(T("Чувствительность","Sensitivity"),20,"%.1f",flags.sens),
+        SL(T("По вертикали","Vertical scale"),58,"%.0f%%",controls.vertical*100),
+        CB(T("Инверсия Y","Invert Y"),86,controls.invert),
+        CH(T("Бег","Sprint"),87,runs[controls.sprint]),
+        SL(T("Мёртвая зона","Stick dead zone"),59,"%.0f%%",controls.deadZone*100),
+        {T("Памятка","Quick guide"),85},
+        {T("Сбросить управление","Reset controls"),89},{back,4}};
+    pages.push_back(input);
+    const char* actions[10][2] = {{"Вперёд","Forward"},{"Назад","Backward"},{"Влево","Left"},{"Вправо","Right"},
+        {"Прыжок","Jump"},{"Бег","Sprint"},{"Рывок","Dash"},{"Использовать","Interact"},{"Фонарь","Flashlight"},{"Терминал","Terminal"}};
+    for (int group=0; group<2; ++group) {
+        Page keys; keys.large=true; keys.title=group?T("Действия","Actions"):T("Движение","Movement");
+        for (int i=group*5; i<group*5+5; ++i) {
+            Item entry = CH(actions[i][en],90+i,binding==i?"...":controls.keyName(i));
+            entry.kind = 4;
+            keys.items.push_back(entry);
+        }
+        keys.items.push_back({binding<0 ? T("Выберите действие и нажмите клавишу","Select an action and press a key") :
+            invalidKey ? T("Клавиша занята системой. Esc отменяет","Reserved key. Esc cancels") :
+            T("Нажмите клавишу или Esc для отмены","Press a key or Esc to cancel"),-1,false});
+        keys.items.push_back({T("Совпавшие клавиши меняются местами","Duplicate keys swap actions"),-1,false});
+        keys.items.push_back({back,82});
+        pages.push_back(keys);
+    }
+    Page guide; guide.large=true; guide.title=T("Памятка","Quick guide");
+    auto hint = [&](std::string title, std::string value) {
+        Item h=CH(title,-1,value); h.enabled=false; h.kind=4; guide.items.push_back(h);
+    };
+    hint(T("Движение","Move"),controls.keyName(0)+" "+controls.keyName(2)+" "+controls.keyName(1)+" "+controls.keyName(3));
+    hint(T("Прыжок","Jump"),controls.keyName(4));
+    hint(T("Бег","Sprint"),controls.sprint==2?T("Авто","Auto"):controls.keyName(5));
+    hint(T("Рывок","Dash"),controls.keyName(6)+T(" / ПКМ"," / RMB"));
+    hint(T("Использовать","Interact"),controls.keyName(7));
+    hint(T("Фонарь","Flashlight"),controls.keyName(8));
+    hint(T("Терминал","Terminal"),controls.keyName(9));
+    hint(T("Пауза","Pause"),"Esc");
+#ifdef HR_PC
+    hint(T("Во весь экран","Full screen"),"F11");
+#endif
+    guide.items.push_back({back,82}); pages.push_back(guide);
 }
 
 void Menu::storyCue(bool opening) {
@@ -585,6 +711,26 @@ void Menu::showPage(int p) {
 
 void Menu::activate(int id) {
     if (id < 0) return;
+    if (binding >= 0) { captureKey(AKEYCODE_ESCAPE,true); return; }
+    if (id>=90 && id<100) { binding=id-90; invalidKey=false; refresh(); return; }
+    if (id==20 || id==58 || id==59) {
+        float lo,hi,step; optRange(id,lo,hi,step);
+        float current=optGet(id);
+        optSet(id,current>.999f?0.f:current+step/(hi-lo));
+        return;
+    }
+    if (id>=86 && id<=89) {
+        if (id==86) controls.invert=!controls.invert;
+        if (id==87) controls.sprint=(controls.sprint+1)%3;
+        if (id==88) {
+            int next=0;
+            for (int i=0;i<3;i++) if (controls.keys==layouts[i]) next=(i+1)%3;
+            controls.keys=layouts[next];
+        }
+        if (id==89) { controls=ControlSettings{}; flags.sens=1.f; }
+        sfx(sAccept.ok()?sAccept:sClick,.8f);
+        refresh(); saveCfg(); return;
+    }
     bool toggle = (id >= 10 && id <= 12) || (id >= 20 && id <= 45) || id == 57 || (id >= 60 && id <= 81);
     if (toggle) sfx(sAccept.ok() ? sAccept : sClick, 0.8f); else { sfx(sClick, 0.8f); sfx(sButton, 0.5f); }
     int to = -1;
@@ -598,6 +744,7 @@ void Menu::activate(int id) {
     else if (id == 8) to = 5;
     else if (id == 9) to = 6;
     else if (id == 56) to = 14;
+    else if (id >= 82 && id <= 85) to = id - 67;
     else if (id >= 13 && id <= 19) to = id - 6;
     else if ((id >= 46 && id <= 49) || id == 53 || id == 55) {
         if (id == 53) flags.resetGraphics();
@@ -653,7 +800,6 @@ void Menu::activate(int id) {
         if (id == 10) flags.god = !flags.god;
         if (id == 11) flags.infAmmo = !flags.infAmmo;
         if (id == 12) flags.noEnemies = !flags.noEnemies;
-        if (id == 20) { flags.sens += 0.2f; if (flags.sens > 2.05f) flags.sens = 0.4f; }
         int keep = page; buildPages(); page = keep;
         if (id >= 20 && id != 57) saveCfg();
         return;
@@ -745,7 +891,7 @@ void Menu::key(int k) {
         if (hot < 0 || hot >= n || hotT <= 0) return;
         const Item& it = its[hot];
         if (it.kind == 1) { float lo, hi, st; if (optRange(it.id, lo, hi, st)) { sfx(sHover, 14.f); optSet(it.id, it.val + (k == 6 ? 1 : -1) * st / (hi - lo)); } }
-        else if (it.kind >= 2) { sfx(sHover, 14.f); activate(it.id); }
+        else if (it.kind == 2 || it.kind == 3) { sfx(sHover, 14.f); activate(it.id); }
     } else if (k == 3) {
         if (hot >= 0 && hot < n && hotT > 0 && its[hot].enabled) { hotT = 0.25f; activate(its[hot].id); }
     } else if (k == 4) {
@@ -942,6 +1088,7 @@ void Menu::draw(int W, int H, const float* vrVP, const float* vrEye) {
             if (it.kind == 0) font.draw(TMVP, it.text, cx, txtY(tth), tth * fontK, r, g, b, al, 1);
             else {   // строка настройки: название слева, справа ползунок / галочка / выбор
                 float sh = tth * 0.8f, bh = step * 0.8f;
+                sh *= std::min(1.f,.355f/std::max(.001f,font.width(it.text,sh*fontK)));
                 font.draw(TMVP, it.text, 0.13f, txtY(sh), sh * fontK, r, g, b, al, 0);
                 const char* SOL = "crosshair_4x4_pixel_solid";
                 float lr = 0.4f, lg = 0.85f, lb = 1.f, la = A * (h ? 1.f : 0.75f), asp = wh > 0 ? ww / wh : 1;
@@ -963,7 +1110,10 @@ void Menu::draw(int W, int H, const float* vrVP, const float* vrEye) {
                     if (it.val > 0.5f) hud->panelSprite(MVP, SOL, bx, cy, s0 * 0.55f, 0.6f, 1.f, 1.f, la, sw * 0.55f);   // отмечено
                     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 } else {
-                    font.draw(TMVP, "<  " + it.vtext + "  >", 0.7f, txtY(sh), sh * fontK, r, g, b, al, 1);
+                    std::string value=it.kind==4?it.vtext:"<  " + it.vtext + "  >";
+                    float vh=sh*std::min(1.f,.35f/std::max(.001f,font.width(value,sh*fontK)));
+                    bool waiting = binding>=0 && it.id==90+binding;
+                    font.draw(TMVP, value, 0.7f, txtY(vh), vh * fontK, waiting?1.f:r, waiting?.68f:g, waiting?.25f:b, al, 1);
                 }
             }
             // прямоугольник касания на экране

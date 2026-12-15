@@ -1222,7 +1222,8 @@ void Game::explode(Level& lvl, const float* p, float dmg, float radius, float r,
     {   // тряска от взрыва: сильнее рядом (ShakeDistance)
         float dx = p[0] - lastEye[0], dy = p[1] - lastEye[1], dz = p[2] - lastEye[2];
         float d = sqrtf(dx * dx + dy * dy + dz * dz);
-        shake = std::max(shake, std::min(2.2f, (1.f - d / (radius * 4.f + 8.f)) * 2.4f));
+        float envelope = std::max(0.f, 1.f - d / (radius * 4.f + 8.f));
+        shake = std::max(shake, 1.65f * envelope * envelope * (3.f - 2.f * envelope));
         float vk = 1.f - d / (radius * 3.f + 6.f);
         if (vk > 0) { vibMs = std::max(vibMs, (int)(60 + vk * 180)); vibAmp = std::max(vibAmp, (int)(70 + vk * 185)); }
         // w1_rocket_explosion: pointlight Intensity 5, AttenuationEnd 10, цвет (0.96, 0.78, 0.56)
@@ -1843,7 +1844,8 @@ void Game::explodePhys(Level& lvl, int i) {
             q.tex = crate && ptex[5] ? 5 : 7; q.frame = (uint8_t)(rand() % (q.tex == 5 ? 25 : 36)); q.add = 0; addPart(q);
         }
         if (o.bF > 0) explode(lvl, p, 0, std::max(o.bRE, 1.5f), 1, 1, 1, 0, o.bF, -1, false);   // force: только толкает предметы
-        shake = std::max(shake, 0.6f);
+        const float dx=p[0]-lastEye[0], dy=p[1]-lastEye[1], dz=p[2]-lastEye[2];
+        shake = std::max(shake, (crate ? .08f : .45f) * std::max(0.f,1.f-sqrtf(dx*dx+dy*dy+dz*dz)/12.f));
     }
 }
 
@@ -2654,6 +2656,7 @@ void Game::drop(Level& lvl, const Enemy& e) {
 }
 
 bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, const float* fwd, bool fire, float dt) {
+    if (!stations.empty()) updateStations(eye,dt);
     for (int k = 0; k < 3; k++) flashlightPos[k] = eye[k] + fwd[k] * 0.38f;
     memcpy(lastPl, pl.pos, 12);
     const Collision& col = lvl.col;
@@ -3272,8 +3275,9 @@ static void enemyMatrix(const Enemy& e, float* m, float tilt) {
     memcpy(m, r, 64);
 }
 
-void Game::setSkinProps(const Archives& A, const std::vector<SkinPropInfo>& v) {
+void Game::setSkinProps(const Archives& A, const std::vector<SkinPropInfo>& v, Level& level) {
     skinProps.clear();
+    stations.clear(); terminalAction = 0; terminalEnt = -1; lastStationTick = 0;
     int ok = 0;
     for (const SkinPropInfo& si : v) {
         std::string key = lower(si.base);
@@ -3285,6 +3289,28 @@ void Game::setSkinProps(const Archives& A, const std::vector<SkinPropInfo>& v) {
         }
         if (!it->second) continue;
         SkinProp p; p.model = it->second.get(); p.clip = si.anim.empty() ? nullptr : p.model->clip(A, si.anim);
+        if (si.terminal) {
+            // Both skins use the common upgrade_machine animation directory.
+            p.model->dir = "data/items/upgrade_machine/";
+            Station station;
+            station.prop = skinProps.size();
+            station.staticInstance = si.staticInstance;
+            const char* names[] = {"close_door","open_door","idle_door","close_door","option_1","option_2","option_3","option_4"};
+            int count = 0;
+            for (int i=0;i<8;i++) {
+                station.clips[i] = p.model->clip(A,names[i]);
+                if (i && station.clips[i]) ++count;
+            }
+            LOGI("terminal: skin ent=%d clips=%d/7 open=%.2fs pos=%.2f %.2f %.2f",
+                 si.ent,count,clipLen(station.clips[Station::Opening]),si.m[12],si.m[13],si.m[14]);
+            if (si.staticInstance >= 0) {
+                if (!station.clips[Station::Opening] || !station.clips[Station::Idle]) continue;
+                level.setHidden(si.staticInstance,true);
+                level.col.setGroupOn(si.staticInstance,true);
+            }
+            p.station = (int)stations.size();
+            stations.push_back(station);
+        }
         memcpy(p.m, si.m, 64); p.t0 = (float)(rand() % 1000) * 0.01f; p.ent = si.ent;
         float lc[3]; for (int k = 0; k < 3; k++) lc[k] = (p.model->bmin[k] + p.model->bmax[k]) * 0.5f;
         for (int k = 0; k < 3; k++) p.c[k] = p.m[k] * lc[0] + p.m[4 + k] * lc[1] + p.m[8 + k] * lc[2] + p.m[12 + k];
@@ -3294,6 +3320,63 @@ void Game::setSkinProps(const Archives& A, const std::vector<SkinPropInfo>& v) {
         skinProps.push_back(p); ok++;
     }
     if (!v.empty()) LOGI("skinned props: %d из %zu, моделей %zu", ok, v.size(), spModels.size());
+}
+
+void Game::updateStations(const float* eye, float dt) {
+    // The terminal pauses simulation. Advance once per update, never per stereo eye.
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (dt <= 0.f && lastStationTick > 0) dt = std::min(.10f,(float)(now - lastStationTick));
+    lastStationTick = now;
+#ifdef HR_PC
+    static const bool test = getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"terminal");
+    if (test) dt = 1.f/30.f;
+#endif
+    const int action = terminalAction; terminalAction = 0;
+    for (Station& s : stations) {
+        const SkinProp& p = skinProps[s.prop];
+        if (wld && p.ent >= 0 && p.ent < (int)wld->ents.size()) {
+            const Ent& owner = wld->ents[p.ent];
+            const bool visible = !owner.destroyed && owner.visible;
+            if (s.staticInstance >= 0 && curLvl) curLvl->col.setGroupOn(s.staticInstance,visible);
+            if (!visible) continue;
+        }
+        const bool selected = terminalEnt >= 0 && p.ent == terminalEnt;
+        auto local = [&](int k) {
+            const float* v = p.m+k;
+            const float len = v[0]*v[0]+v[1]*v[1]+v[2]*v[2];
+            return ((eye[0]-p.m[12])*v[0]+(eye[1]-p.m[13])*v[1]+(eye[2]-p.m[14])*v[2])/std::max(.0001f,len);
+        };
+        const float x=fabsf(local(0)), y=local(4), z=local(8);
+        const bool inside = z > -.25f && z < 3.35f;
+        const bool enter = selected || (inside && x < 1.5f && y > -3.8f && y < -.8f);
+        const bool stay = enter || (inside && x < 2.3f && y > -4.55f && y < -.05f);
+        auto play = [&](int state) {
+            s.state = state; s.elapsed = 0;
+            const Clip* clip = s.clips[state];
+            if (state != Station::Closed) LOGI("terminal: ent=%d anim=%s",p.ent,clip ? clip->name.c_str() : "missing");
+        };
+        if (selected && action>=1 && action<=4) s.pending = Station::Option1 + action - 1;
+        s.away = stay ? 0.f : std::min(3.f,s.away+dt);
+        if (s.state == Station::Closed) {
+            if (enter) play(Station::Opening);
+            continue;
+        }
+        s.elapsed += dt;
+        if (s.state == Station::Closing) {
+            if (enter) {
+                float fraction = std::min(1.f,s.elapsed / std::max(.001f,clipLen(s.clips[s.state])));
+                play(Station::Opening);
+                s.elapsed = (1.f-fraction)*clipLen(s.clips[s.state]);
+            } else if (s.elapsed >= clipLen(s.clips[s.state])) play(Station::Closed);
+            continue;
+        }
+        if (s.away > 2.f) { s.pending = 0; play(Station::Closing); continue; }
+        if (s.state != Station::Idle && s.elapsed >= clipLen(s.clips[s.state])) play(Station::Idle);
+        if (s.pending && s.state != Station::Opening) {
+            if (s.clips[s.pending]) play(s.pending);
+            s.pending = 0;
+        }
+    }
 }
 
 void Game::drawSkinProps(const float* cam, const float planes[6][4]) {
@@ -3306,7 +3389,12 @@ void Game::drawSkinProps(const float* cam, const float planes[6][4]) {
         float dx = p.c[0] - cam[0], dy = p.c[1] - cam[1];
         if (!vis || dx * dx + dy * dy > 120.f * 120.f) continue;
         SkinnedModel& m = *p.model;
-        if (p.clip) p.clip->sample(now + p.t0, true, m.sk, pose); else pose = m.sk.ref;
+        if (p.station >= 0) {
+            const Station& s = stations[p.station];
+            const Clip* clip = s.clips[s.state];
+            if (clip) clip->sample(s.state == Station::Closed ? clipLen(clip) : s.elapsed, s.state == Station::Idle, m.sk, pose);
+            else pose = m.sk.ref;
+        } else if (p.clip) p.clip->sample(now + p.t0, true, m.sk, pose); else pose = m.sk.ref;
         skinPalette(m.sk, pose, world, pal);
         rend.draw(m, p.m, pal, 0.f);
     }
@@ -3810,6 +3898,9 @@ void Game::attachWorld(World* w, Level* l) {
     };
 }
 
+#ifdef HR_PC
+#include "circuit_test.inc"
+#endif
 void Game::physFunc(int i, const std::string& f, float arg) {
     if (i < 0 || i >= (int)phys.size() || !curLvl) return;
     PhysObj& o = phys[i];
@@ -4009,6 +4100,8 @@ void Game::drawBeams(const float* cam, const float* R, const float* U) {
         auto it = beamTex.find(E.btex);
         if (it == beamTex.end()) { std::string n = E.btex; size_t sl = n.find_last_of("\\/"); if (sl != std::string::npos) n = n.substr(sl + 1); it = beamTex.emplace(E.btex, loadTex(*arch, n)).first; }
         GLuint tex = it->second;
+        const bool barrier=E.fieldRay();
+        if (!tex && barrier) tex=wfxTex[0];
         if (!tex) continue;
         bool bw = E.btex.find("_bw") != std::string::npos;
         float cr = bw ? 1.0f : 1.4f, cg = bw ? 0.35f : 1.4f, cb = bw ? 0.55f : 1.4f;
@@ -4042,7 +4135,18 @@ void Game::drawBeams(const float* cam, const float* R, const float* U) {
                     if (wl < 1e-6f) { memcpy(prev, cur, 12); continue; }
                     float hw = E.bw * 0.5f * (s ? 0.7f : 1.f);
                     float ax[3] = {sd[0] * 0.5f, sd[1] * 0.5f, sd[2] * 0.5f}, ay[3] = {w[0] / wl * hw, w[1] / wl * hw, w[2] / wl * hw};
-                    fxQuad(c, ax, ay, tex, cr * flick, cg * flick, cb * flick, 0.9f);
+                    if (barrier) {
+                        const float pulse = .85f + .15f*sinf(tt*5.f + E.m[14]*3.f);
+                        if (!s && fxHigh) {
+                            float halo[3]={ay[0]*2.7f,ay[1]*2.7f,ay[2]*2.7f};
+                            fxQuad(c,ax,halo,tex,1.f,.08f,.23f,.27f*pulse);
+                        }
+                        fxQuad(c,ax,ay,tex,1.8f*pulse,.32f*pulse,.6f*pulse,.96f);
+                        if (!s) {
+                            for (float& x : ay) x *= .29f;
+                            fxQuad(c,ax,ay,tex,1.9f,1.1f,1.25f,.85f);
+                        }
+                    } else fxQuad(c, ax, ay, tex, cr * flick, cg * flick, cb * flick, 0.9f);
                     memcpy(prev, cur, 12);
                 }
             }

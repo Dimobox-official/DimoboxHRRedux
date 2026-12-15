@@ -24,7 +24,11 @@ struct SpawnInfo { float pos[3]; float yaw; std::string chain; int ent = -1, cou
 // физический предмет уровня (шаблоны junk / Explodable: бочки, ящики, баллоны)
 // скинированный объект уровня (Mesh = { EntityType = SKINNED_MESH, Skeleton ... }: хирургический стол и т.п.) —
 // без статической .rhm; рисуется рендером персонажей, анимация DefaultState дерева BlendTreeDefinition в цикле
-struct SkinPropInfo { std::string base, anim; float m[16]; int ent = -1; };
+struct SkinPropInfo {
+    std::string base, anim; float m[16]; int ent = -1;
+    bool terminal = false;
+    int staticInstance = -1;
+};
 
 struct PhysInfo {
     int inst = -1;
@@ -156,6 +160,9 @@ public:
     Sfx sAlarm, sBip, sScreenTouch, sElevatorButton, sBarOn, sBarOff, sExplCar, sGate, sLiftStart, sLiftStop, sLiftDoor;
     std::map<std::string, GLuint> beamTex;   // текстуры молний (sprites/beam barrier...)
     void drawBeams(const float* cam, const float* R, const float* U);
+#ifdef HR_PC
+    void testCircuits(Level& level, bool start);
+#endif
     // fwd — направление взгляда; возвращает true, если игрок погиб
     bool update(const Archives& A, Level& lvl, Player& pl, const float* eye, const float* fwd, bool fire, float dt);
     void draw(const Archives& A, const float* VP, const float* cam, const float* fog, float fogD, float fogM, const float planes[6][4]);
@@ -173,7 +180,8 @@ public:
     void setLightLevel(const Level* l) { rend.lightLevel = l; }
     void setNormalMaps(bool on) { rend.normalMaps = on; }
     void setPhysics(const std::vector<PhysInfo>& v, Level& lvl);
-    void setSkinProps(const Archives& A, const std::vector<SkinPropInfo>& v);
+    void setSkinProps(const Archives& A, const std::vector<SkinPropInfo>& v, Level& level);
+    int terminalEnt = -1, terminalAction = 0;
     void initProjMeshes(const Archives& A, Level& lvl);   // модели ракеты/гранат из data/items (пул экземпляров уровня)
     void drawWorldFx(const float* VP, const float* cam, const float* right, const float* up);   // снаряды, трассеры
     int collectLights(const float* cam, float (*P)[3], float (*C)[3], float* Rr, int maxN) const;
@@ -403,7 +411,17 @@ private:
     bool wasGround = true;
 
     std::vector<std::unique_ptr<SkinnedModel>> models;
-    struct SkinProp { SkinnedModel* model; const Clip* clip; float m[16]; float t0; int ent; float c[3], r; };
+    struct SkinProp { SkinnedModel* model; const Clip* clip; float m[16]; float t0; int ent; float c[3], r; int station = -1; };
+    struct Station {
+        enum State { Closed, Opening, Idle, Closing, Option1, Option2, Option3, Option4 };
+        size_t prop = 0;
+        const Clip* clips[8] = {};
+        int state = Closed, pending = 0, staticInstance = -1;
+        float elapsed = 0, away = 0;
+    };
+    std::vector<Station> stations;
+    double lastStationTick = 0;
+    void updateStations(const float* eye, float dt);
     std::map<std::string, std::unique_ptr<SkinnedModel>> spModels;
     std::vector<SkinProp> skinProps;
     void drawSkinProps(const float* cam, const float planes[6][4]);

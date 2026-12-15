@@ -93,7 +93,7 @@ void Hud::begin(const float* mvp, float ySign) {
 
 void Hud::bindAt(int at) {
     if (at == curAt) return;
-    glBindTexture(GL_TEXTURE_2D, at == 2 ? frameTex : at ? xtex : tex); curAt = at;
+    glBindTexture(GL_TEXTURE_2D, at == 3 ? upgradeTex : at == 2 ? frameTex : at ? xtex : tex); curAt = at;
 }
 
 void Hud::sprite(const char* name, float cx, float cy, float h, float r, float g, float b, float a, float rot) {
@@ -111,6 +111,7 @@ void Hud::spriteRect(const char* name, float cx, float cy, float w, float h, flo
     bindAt(s.at);
     float sc = s.at ? xScale : texScale, tw = s.at ? xW : texW, th = s.at ? xH : texH;
     if (s.at == 2) { sc = frameScale; tw = frameW; th = frameH; }
+    if (s.at == 3) { sc = upgradeScale; tw = upgradeW; th = upgradeH; }
     glUniform4f(uRect, cx, cy, w, h);
     float ang = rot * 6.2831853f;
     glUniform2f(uRot, cosf(ang), sinf(ang));
@@ -124,6 +125,14 @@ void Hud::spriteRect(const char* name, float cx, float cy, float w, float h, flo
 
 void Hud::loadXray(const Archives& A, int lang) {
     story = {};
+    previewHint = {};
+    if (lang != upgradeLang || !upgradeTex) {
+        if ((lang != 1 && loadAux(A, "upgrade_ru", 3)) || loadAux(A, "upgrade", 3)) {
+            upgradeLang = lang;
+            LOGI("hud: upgrade icons=%d/%d/%d ext=%d", has("upg_menu_icon_0"), has("upg_menu_icon_1"),
+                 has("upg_menu_icon_2"), has("upg_menu_ext_0a"));
+        }
+    }
     if (lang != frameLang || !frameTex) {
         if ((lang != 1 && loadAux(A, "frame_ru", 2)) || loadAux(A, "frame", 2)) frameLang = lang;
     }
@@ -136,7 +145,8 @@ bool Hud::loadAux(const Archives& A, const std::string& base, int slot) {
     std::vector<uint8_t> d;
     if (!A.read("data/textures/animatix/output/" + base + ".hat", d)) return false;
     std::vector<uint8_t> t; Image img;
-    if (!A.read("data/textures/animatix/output/_" + base + "_output.dds", t) || !decodeDDS(t, img, 1024)) { LOGI("hud: нет атласа %s", base.c_str()); return false; }
+    const int maxSize = slot == 3 && sizeof(void*) == 8 ? 2048 : 1024;
+    if (!A.read("data/textures/animatix/output/_" + base + "_output.dds", t) || !decodeDDS(t, img, maxSize)) { LOGI("hud: нет атласа %s", base.c_str()); return false; }
     for (auto it = spr.begin(); it != spr.end();) { if (it->second.at == slot) it = spr.erase(it); else ++it; }
     std::string s(d.begin(), d.end());
     float full = 1024;
@@ -151,7 +161,7 @@ bool Hud::loadAux(const Archives& A, const std::string& base, int slot) {
         Spr r; r.at = slot;
         if (sscanf(line.c_str() + k + 8, "%f %f %f %f", &r.x, &r.y, &r.w, &r.h) == 4) spr[line.substr(0, dot)] = r;
     }
-    GLuint& target = slot == 2 ? frameTex : xtex;
+    GLuint& target = slot == 3 ? upgradeTex : slot == 2 ? frameTex : xtex;
     if (!target) glGenTextures(1, &target);
     glBindTexture(GL_TEXTURE_2D, target);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, img.w, img.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.rgba.data());
@@ -160,7 +170,8 @@ bool Hud::loadAux(const Archives& A, const std::string& base, int slot) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    if (slot == 2) { frameScale = img.w / full; frameW = (float)img.w; frameH = (float)img.h; }
+    if (slot == 3) { upgradeScale = img.w / full; upgradeW = (float)img.w; upgradeH = (float)img.h; }
+    else if (slot == 2) { frameScale = img.w / full; frameW = (float)img.w; frameH = (float)img.h; }
     else { xScale = img.w / full; xW = (float)img.w; xH = (float)img.h; }
     curAt = -1;
     LOGI("hud: atlas %s %dx%d", base.c_str(), img.w, img.h);
@@ -279,15 +290,7 @@ void Hud::panelSprite(const float* mvp, const char* name, float cx, float cy, fl
     if (it == spr.end()) return;
     begin(mvp, -1);
     if (w <= 0) { sprite(name, cx, cy, h, r, g, b, a); return; }
-    // растянуть на w x h (без сохранения пропорций)
-    const Spr& s = it->second;
-    bindAt(s.at);
-    glUniform4f(uRect, cx, cy, w, h);
-    glUniform2f(uRot, 1, 0);
-    float px = 0.5f / texW, py = 0.5f / texH;
-    glUniform4f(uUV, s.x * texScale / texW + px, s.y * texScale / texH + py, s.w * texScale / texW - 2 * px, s.h * texScale / texH - 2 * py);
-    glUniform4f(uColor, r, g, b, a);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    spriteRect(name, cx, cy, w, h, r, g, b, a);
 }
 
 void Hud::quadTex(const float* mvp, GLuint t, float r, float g, float b, float a) {
@@ -443,6 +446,9 @@ void Hud::drawPanels(const float* bars, const float* stats, const HudState& st, 
 }
 
 void Hud::destroy() {
+    if (upgradeTex) glDeleteTextures(1, &upgradeTex);
+    upgradeTex = 0;
+    upgradeLang = -1;
     if (frameTex) glDeleteTextures(1, &frameTex);
     if (xtex) glDeleteTextures(1, &xtex);
     xtex = frameTex = 0;

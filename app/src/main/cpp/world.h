@@ -27,6 +27,10 @@ struct Ent {
     float m0[16], m[16];          // мир при расстановке и сейчас
     int inst = -1, box = -1, phys = -1;
     bool active = true, destroyed = false, visible = true;
+    bool isCable() const { return ext == "cable" || chain.rfind("cable|",0)==0; }
+    bool fieldTrigger() const { return chain.find("barrier_trigger") != std::string::npos; }
+    bool fieldRay() const { return !bpts.empty() && btex.find("barrier") != std::string::npos; }
+    int lostPowerFrom = -1;
     std::map<std::string, std::vector<EntAct>> ev;
     // animpath
     std::vector<std::string> ctrl;
@@ -52,7 +56,7 @@ struct Ent {
     bool script = false; std::vector<EntAct> sacts; std::vector<std::string> sguard, sset;
     std::set<std::string> priv;   // SetPrivateVal объекта
     // original scripted dialogue/objective objects; text fields are localization keys
-    bool story = false, storyLook = false, storyOnce = true, storyDone = false;
+    bool story = false, storyLook = false, storyOnce = true, storyDone = false, storyHint = false;
     int storyKind = 0, hintId = -1; // 1 message, 2 briefing, 3 objective add, 4 objective update
     std::string storyText, storyTitle, storyDesc, storyPortrait, storyVoice;
     int fx = 0; float fxTtl = 10;   // 1 — искры fx_explodable_lightning (TimeToLive)
@@ -110,7 +114,8 @@ public:
     bool levelDone = false; std::string levelNext;
 private:
     std::unordered_multimap<std::string, int> byName;
-    struct Pending { float at; int ent; std::string func; };
+    struct Pending { float at; int ent; std::string func; int powerSource = -1; };
+    void deliver(int target, const std::string& action, int powerSource);
     std::vector<Pending> pending;
     int callDepth = 0;
     void setActive(int e, bool on);

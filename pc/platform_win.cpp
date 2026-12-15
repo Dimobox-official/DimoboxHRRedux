@@ -143,7 +143,7 @@ void AAsset_close(AAsset* a) { delete a; }
 
 // ---------------- окно и очередь событий ----------------
 static HWND gWnd = nullptr;
-static HCURSOR gHrCursor = nullptr;   // системный курсор Windows
+static HCURSOR gHrCursor = nullptr;   // курсор из оригинала (textures/system/cursor.dds)
 static android_app gApp;
 static ANativeActivity gAct;
 static JavaVM gVm;
@@ -387,6 +387,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DESTROY: return 0;
     case WM_ACTIVATE:
         gFocus = LOWORD(w) != WA_INACTIVE;   // без фокуса мышь отпускается, с фокусом — захватывается снова
+        if (!gFocus) pushCmd(APP_CMD_LOST_FOCUS);
         applyCapture();
         return 0;
     case WM_SIZE:
@@ -879,10 +880,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
 
     WNDCLASSEXW wc{sizeof wc};
     wc.style = CS_OWNDC; wc.lpfnWndProc = wndProc; wc.hInstance = inst;
-    gHrCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hCursor = gHrCursor;
-    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
-    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION); wc.lpszClassName = L"HRReduxPC";
+    gHrCursor = LoadCursorW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(2)); LOGI("cursor: HR %s", gHrCursor ? "ok" : "нет"); if (!gHrCursor) gHrCursor = LoadCursor(nullptr, IDC_ARROW); wc.hCursor = gHrCursor; wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.hIcon = LoadIcon(inst, MAKEINTRESOURCE(1)); wc.lpszClassName = L"HRReduxPC";
     RegisterClassExW(&wc);
     RECT r{0, 0, 1600, 900};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
