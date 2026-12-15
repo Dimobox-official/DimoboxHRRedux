@@ -1,6 +1,8 @@
 # Dimobox HR Redux
 
-Ветка beta 37 включает [порт и результаты проверок](BETA37.md), [Dimobox Studio и пять бенчмарков](DimoboxEngine/README.md), [сборку SDL для Linux и macOS](desktop/README.md). Готовая браузерная версия Studio собирается задачей Build Dimobox Studio в GitHub Actions. Для ручной сборки в каталоге DimoboxEngine выполните `npm ci`, затем `npm run dist`.
+[Скачать Beta 38 для Android ARM64](https://github.com/Dimobox-official/DimoboxHRRedux/releases/download/beta38-android/DimoboxHRRedux_beta38_arm64_debug.apk) · [Выбор папки и настройки графики](BETA38.md)
+
+В ветке доступны [результаты проверки Beta 37](BETA37.md), [Dimobox Studio и пять бенчмарков](DimoboxEngine/README.md), [сборка SDL для Linux и macOS](desktop/README.md). Готовая браузерная версия Studio собирается задачей Build Dimobox Studio в GitHub Actions. Для ручной сборки в каталоге DimoboxEngine выполните `npm ci`, затем `npm run dist`.
 
 Неофициальный фан-порт Hard Reset Redux для Windows, VR (OpenXR) и Android на собственном движке C++. Автор движка и порта — **Dimobox**. Оригинальную игру разработала Flying Wild Hog.
 
