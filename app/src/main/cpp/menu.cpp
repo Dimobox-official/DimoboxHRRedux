@@ -360,11 +360,15 @@ bool Menu::init(const Archives& A, Mixer* mixer, Hud* h, const std::vector<std::
         std::shared_ptr<std::vector<uint8_t>> bank(new std::vector<uint8_t>());
         if (A.read("data/sound/music_stream_menu.fsb", *bank)) {
             music.reset(new Pcm());
+            cancelMusic = false;
+            musicState = 0;
             musicThread = std::thread([this, bank]() {
-                bool ok = decodeFsbVorbis(*bank, "menu-music-combined", *music);
+                bool ok = decodeFsbVorbis(*bank, "menu-music-combined", *music, nullptr, &cancelMusic);
+                if (cancelMusic) return;
                 // «combined»: каналы заметно разные (корреляция ~0.44 — слои музыки), в наушниках часть слышна одним ухом —
                 // сводим каждый канал с долей соседнего, чтобы музыка была в обоих ушах
                 if (ok && music->ch == 2) for (size_t i = 0; i + 1 < music->s.size(); i += 2) {
+                    if (!(i & 16383) && cancelMusic) return;
                     int l = music->s[i], r = music->s[i + 1];
                     music->s[i] = (int16_t)((l * 65 + r * 35) / 100); music->s[i + 1] = (int16_t)((r * 65 + l * 35) / 100);
                 }
@@ -1529,8 +1533,9 @@ void Menu::destroy() {
     panelFailed=false;
     if (mix && ambVoice) mix->stopVoice(ambVoice);
     ambVoice = 0;
-    if (mix && musicVoice) mix->stopVoice(musicVoice);
+    if (mix && musicVoice) mix->stopVoice(musicVoice,0.f);
     musicVoice = 0; inMenu = false;
+    cancelMusic = true;
     if (musicThread.joinable()) musicThread.join();
     if (bg) { bg->destroy(); bg.reset(); }
     machine.destroy(); machineOk = false;

@@ -178,6 +178,7 @@ private:
     int ambVoice = 0;
     // музыка меню: music_stream_menu.fsb / menu-music-combined, декодируется в фоне
     std::unique_ptr<Pcm> music; std::thread musicThread; std::atomic<int> musicState{0};   // 0 — грузится, 1 — готова, 2 — нет
+    std::atomic<bool> cancelMusic{false};
     int musicVoice = 0; bool inMenu = false;
     std::unique_ptr<Level> bg;
     SkinnedModel machine;

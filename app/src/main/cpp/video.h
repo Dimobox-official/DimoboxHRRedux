@@ -24,7 +24,12 @@ public:
     bool finished() const { return done; }
     bool started() const { return clockOn; }
     bool hasFrame() const { return frames > 0; }
-    double duration() const { return nFrames * frameDt; }
+    double duration() const {
+#ifndef HR_PC
+        if (!clockOn) return 0.0; // AVI metadata is read by the Android decoder thread.
+#endif
+        return nFrames * frameDt;
+    }
     void requestStop() { quit = true; }  // останавливаем оба декодера одновременно, до join
     void close();
     ~VideoPlayer() { close(); }

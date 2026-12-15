@@ -870,6 +870,12 @@ int World::usable(const float* eye, const float* fwd) const {
                 memcpy(c, &ents[child].m[12], sizeof c);
                 break;
             }
+        } else if (E.kind == Ent::Button && E.chain.find("button_panel_02_a_useable") != std::string::npos) {
+            // The wall switch origin is already above ground. Aim at its actual display.
+            memcpy(c,&E.m[12],sizeof c);
+            for(int child:E.kids) if(ents[child].name.find("animatix_env_button_enabled")==0) {
+                memcpy(c,&ents[child].m[12],sizeof c); break;
+            }
         } else if (E.kind == Ent::Button && E.chain.find("button_panel_03_a_useable") != std::string::npos) {
             // Эта панель крепится прямо на створку на высоте 1.5 м.
             memcpy(c, &E.m[12], sizeof c);

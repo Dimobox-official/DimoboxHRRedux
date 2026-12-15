@@ -45,6 +45,23 @@ for(const [i,map] of maps.entries()){
  if(process.env.HR_TEST_UI==='story'&&map==='level2'){
    result.ok=result.ok&&s.includes('cln2=1 mech=1')
  }
+ const ui=process.env.HR_TEST_UI
+ if(ui==='factory'){
+   const inside=map==='dlc1_factory_inside'
+   result.gate=s.match(/^test factory: inside=.+$/m)?.[0]
+   result.ok&&=!!(result.gate?.startsWith('test factory: inside='+Number(inside)+' ')&&
+     result.gate.endsWith(' open=1')&&(inside||s.includes('test factory: use=1 active=1 locked=0')))
+ }
+ if(ui==='survival'){
+   result.wave=s.match(/^smoke: survival .+$/m)?.[0]
+   result.ok&&=/^smoke: survival firstLive=[1-9]\d* completed=1 missing=0 score=[1-9]\d* secondLive=[1-9]/.test(result.wave)
+ }
+ if(ui==='switch'){
+   result.ok&&=['level2','low3','mid3','level2'].every((name,i)=>s.includes('test switch: step='+i+' map='+name+' GL=0'))
+ }
+ if(ui==='novak') result.ok&&=['spawn ok=1 actors=2','midway ok=1 run=1 clip=1','complete ok=1 actors=0'].every(k=>s.includes('test novak '+k))
+ if(ui==='gorilla'||ui==='emp') result.ok&&=[0,1,2,3].every(i=>s.includes('test '+ui+' phase='+i+' ok=1'))
+ if(ui==='objectives'&&map==='level2') result.ok&&=s.includes('smoke: objectives visible title=level2_m1 status=1')
  result.arch=x86?'x86':'x64'
  result.textures=s.match(/^texture quality: .*$/mg)?.at(-1)
  result.graphics=s.match(/^контекст: .+$/m)?.[0]

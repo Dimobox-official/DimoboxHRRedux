@@ -38,6 +38,7 @@ public:
     void destroy();                    // GL-ресурсы
     ~LoadScreen() { end(); }
 private:
+    void stopMedia();
     void startMedia(const Archives& A,const std::string& name,const std::string& snd,bool loop);
     bool deferred = false, mediaOpen = false, english = false;
     std::string introPath, introSound;

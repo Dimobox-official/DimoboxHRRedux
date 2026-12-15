@@ -29,19 +29,22 @@ bool VideoPlayer::parse() {
     struct L { uint64_t at, end; };
     std::vector<L> st{{base + 12, base + std::min<uint64_t>(size, 8 + (uint64_t)u32(h + 4))}};
     while (!st.empty()) {
+        if (quit) return false;
         L& l = st.back();
         if (l.at + 8 > l.end) { st.pop_back(); continue; }
         uint8_t c[12];
         if (!rd(fd, c, 8, l.at)) return false;
         uint32_t sz = u32(c + 4);
         uint64_t data = l.at + 8, next = data + sz + (sz & 1);
+        if (data + sz > l.end) return false;
         l.at = next;
         if (!memcmp(c, "LIST", 4) || !memcmp(c, "RIFF", 4)) {
-            if (rd(fd, c + 8, 4, data)) st.push_back({data + 4, std::min(data + sz, st.back().end)});
+            if (sz < 4 || st.size() >= 32) return false;
+            st.push_back({data + 4, data + sz});
             continue;
         }
         if (!memcmp(c, "avih", 4) && sz >= 40) {
-            uint8_t a[40]; rd(fd, a, 40, data);
+            uint8_t a[40]; if (!rd(fd, a, 40, data)) return false;
             if (u32(a)) frameDt = u32(a) / 1e6;
             vw = (int)u32(a + 32); vh = (int)u32(a + 36);
         } else if (c[2] == 'd' && (c[3] == 'c' || c[3] == 'b') && sz) chunks.push_back({data, sz});
@@ -54,9 +57,9 @@ bool VideoPlayer::open(const Archives& A, const std::string& name, bool lp) {
     close();
     if (!A.locate(name, fd, base, size)) { LOGI("video: нет %s", name.c_str()); return false; }
     chunks.clear();
-    if (!parse()) { LOGI("video: %s — не AVI", name.c_str()); return false; }
+    nFrames = 0; frameDt = 0.04; vw = 1280; vh = 720;
     loop = lp; quit = false; done = false; clockOn = false; frames = 0; serial = shown = 0;
-    LOGI("video: %s %dx%d, %d кадров, %.1f к/с", name.c_str(), vw, vh, nFrames, 1.0 / frameDt);
+    LOGI("video: открытие %s", name.c_str());
     th = std::thread(&VideoPlayer::run, this);
     return true;
 }
@@ -67,9 +70,19 @@ double VideoPlayer::clock() const {
 }
 
 void VideoPlayer::run() {
+    // Thousands of short reads via a document provider can block the input looper.
+    // Publish the dimensions only with the first image under mu in update().
+    const auto indexing = std::chrono::steady_clock::now();
+    if (!parse() || quit || chunks[0].second > 32u*1024u*1024u) {
+        if (!quit) LOGI("video: неверный индекс AVI");
+        done = true;
+        return;
+    }
+    LOGI("video: %dx%d, %d кадров, %.1f к/с, индекс %lld мс", vw, vh, nFrames, 1.0 / frameDt,
+        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-indexing).count());
     // SPS/PPS из первого кадра — в csd-0/csd-1
     std::vector<uint8_t> first(chunks[0].second);
-    rd(fd, first.data(), first.size(), chunks[0].first);
+    if (!rd(fd, first.data(), first.size(), chunks[0].first) || quit) { done = true; return; }
     std::vector<uint8_t> sps, pps;
     for (size_t i = 0; i + 4 < first.size();) {
         size_t sc = (first[i] == 0 && first[i + 1] == 0 && first[i + 2] == 1) ? 3 : (first[i] == 0 && first[i + 1] == 0 && first[i + 2] == 0 && first[i + 3] == 1) ? 4 : 0;
@@ -118,8 +131,11 @@ void VideoPlayer::run() {
                     inEos = true;
                 } else {
                     size_t cap; uint8_t* buf = AMediaCodec_getInputBuffer(c, bi, &cap);
-                    uint32_t n = std::min<uint32_t>(chunks[in].second, (uint32_t)cap);
-                    rd(fd, buf, n, chunks[in].first);
+                    uint32_t n = chunks[in].second;
+                    if (!buf || n > cap || !rd(fd, buf, n, chunks[in].first)) {
+                        LOGI("video: ошибка чтения кадра %d", in);
+                        break;
+                    }
                     AMediaCodec_queueInputBuffer(c, bi, 0, n, (uint64_t)in * (uint64_t)(frameDt * 1e6), 0);
                     in++;
                 }
@@ -203,7 +219,8 @@ bool VideoPlayer::update() {
     AHardwareBuffer* hb = nullptr;
     EGLImageKHR ei = EGL_NO_IMAGE_KHR;
     EGLDisplay dpy = eglGetCurrentDisplay();
-    if (pGetClientBuf && AImage_getHardwareBuffer(img, &hb) == AMEDIA_OK && hb) {
+    if (pGetClientBuf && pCreateImage && pDestroyImage && pImageTarget &&
+        AImage_getHardwareBuffer(img, &hb) == AMEDIA_OK && hb) {
         EGLClientBuffer cb = pGetClientBuf(hb);
         EGLint at[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
         if (cb) ei = pCreateImage(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cb, at);

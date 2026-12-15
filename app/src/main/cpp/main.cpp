@@ -178,7 +178,7 @@ struct App {
     int introIdx = -1;   // интро при запуске (data/cs/intro.lst), -1 — нет
 #ifndef HR_PC
     int startupError=1;
-    bool firstFrame=true;
+    bool firstFrame=true, resumed=false;
 #endif
     Screens screens;                    // экраны кнопок и мониторов дверей (animatix)
     World world;                        // объекты уровня с именами и событиями (кнопки, ворота, триггеры, точки появления)
@@ -1497,7 +1497,8 @@ struct PropLoader {
                 if (c0.valid()) combatAfter = c0.num(8);
             }
             int root = -1;
-            if (r.get("Name").str() == "level") {   // level.nut: события уровня (OnLevelStarted)
+            // DLC area roots omit Name, but still declare the initial event chain.
+            if (r.get("Name").str() == "level" || (!defer && r.get("OnLevelStarted").isArray())) {
                 Ent E; E.name = "level"; float I2[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
                 memcpy(E.m0, I2, 64); memcpy(E.m, I2, 64); E.active = true;
                 events(r, "", E);
@@ -3496,6 +3497,26 @@ static void frame(App& a) {
 #ifdef HR_PC
     if (getenv("HR_SMOKE") && a.level && a.level->ready() && a.gameOk) {
         static int frames = 0;
+        if(frames==4 && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"factory")) {
+            auto& w=a.world;
+            bool inside=levelDirName(a.levels[a.levelIdx])=="dlc1_factory_inside";
+            int upper=w.named(inside?"gate_02_a_003":"factory_fop_gate_000");
+            int lowerGate=inside?w.named("roller_gate_01_d_003"):-1;
+            int panel=w.named(inside?"button_01_useable_shield_003":"button_panel_02_a_useable_shield_001");
+            auto z=[&](int i){return i>=0?w.ents[i].m[14]:-1000.f;};
+            bool input=inside;
+            if(!inside && panel>=0) {
+                const Ent& e=w.ents[panel];
+                float eye[]={e.m[12]+1.2f,e.m[13],e.m[14]+.22f}, look[]={-1,0,0};
+                input=w.usable(eye,look)==panel;
+                LOGI("test factory: use=%d active=%d locked=%d",int(input),int(e.active),int(e.locked));
+                if(input) w.use(panel);
+            }
+            for(int i=0;i<(inside?140:35);++i) w.update(.1f,a.player.pos,a.cam,fwd,&a.yaw);
+            bool open=input && fabsf(z(upper)-(inside?11.7339f:5.44247f))<.04f &&
+                (!inside || fabsf(z(lowerGate)+6.27841f)<.04f);
+            LOGI("test factory: inside=%d upper=%.3f lower=%.3f open=%d",int(inside),z(upper),z(lowerGate),int(open));
+        }
         if (getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"switch") && frames==5) {
             static int next=0;
             const char* sequence[]={"low3","mid3","level2"};
@@ -3813,6 +3834,10 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
 
 static void onCmd(android_app* app, int32_t cmd) {
     App& a = *(App*)app->userData;
+#ifndef HR_PC
+    if (cmd == APP_CMD_PAUSE) a.resumed = false;
+    if (cmd == APP_CMD_RESUME) { a.resumed = true; a.last = std::chrono::steady_clock::now(); }
+#endif
     if (cmd == APP_CMD_TERM_WINDOW || cmd == APP_CMD_PAUSE || cmd == APP_CMD_LOST_FOCUS)
         a.menu.finishSlider();
     if (cmd == APP_CMD_INIT_WINDOW && app->window) {
@@ -3850,6 +3875,9 @@ void android_main(android_app* app) {
     while (!app->destroyRequested) {
         int events; android_poll_source* src;
         int timeout = a.surf != EGL_NO_SURFACE ? 0 : -1;
+#ifndef HR_PC
+        if (!a.resumed) timeout = -1;
+#endif
         int ident;
         while ((ident = ALooper_pollOnce(timeout, nullptr, &events, (void**)&src)) >= 0) {
 #ifndef HR_PC
@@ -3873,6 +3901,9 @@ void android_main(android_app* app) {
             timeout = 0;
         }
         if (app->destroyRequested) break;
+#ifndef HR_PC
+        if (!a.resumed) continue;
+#endif
         if (a.surf != EGL_NO_SURFACE && a.ctx != EGL_NO_CONTEXT) {
             frame(a);
 #ifndef HR_PC

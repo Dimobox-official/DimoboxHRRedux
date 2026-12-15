@@ -118,6 +118,7 @@ void LoadScreen::begin(const Archives& A, Mixer* m, const std::string& level, in
 void LoadScreen::startIntro(const Archives& A) {
     if (!on || !deferred) return;
     deferred = false;
+    if (tapped) return;
     startMedia(A,introPath,introSound,false);
 }
 
@@ -143,7 +144,11 @@ void LoadScreen::startMedia(const Archives& A,const std::string& name,const std:
             LOGI("loading: звук %s с %.2f с", snd.c_str(), at / p->rate);
         };
         if (!decodeFsbSampleFromArchive(*ap,"data/sound/gui_movie.fsb",snd,*p,false,tryStart,&quit)) return;
-        for (int k = 0; k < 400 && !quit && !voice && !video.finished(); k++) { tryStart(p->frames()); usleep(10000); }
+        // A slow document provider may keep the AVI decoder indexing past the audio prebuffer.
+        for (int k = 0; k < 400 && !quit && !voice && !video.finished();) {
+            if (video.started()) { tryStart(p->frames()); ++k; }
+            usleep(10000);
+        }
         if (voice < 0) voice = 0;
     });
 }
@@ -157,7 +162,11 @@ bool LoadScreen::update(float dt, bool loaded) {
     if (!on) return false;
     t += dt;
     if (mediaOpen) video.update();
-    if (!loaded) { tapped = false; return false; }
+    if (!loaded) {
+        // Keep the progress bar and the pending tap until the map is safe to enter.
+        if (tapped && levelIntro() && mediaOpen) stopMedia();
+        return false;
+    }
     if (loadedT < 0) loadedT = t;
     if (!needTap) return true;
     return tapped || !mediaOpen || video.finished();
@@ -228,7 +237,7 @@ void LoadScreen::draw(int W, int H, float progress, bool loaded, Font* font, flo
     glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
 }
 
-void LoadScreen::end() {
+void LoadScreen::stopMedia() {
     quit = true;
     video.requestStop();
     if (audioTh.joinable()) audioTh.join();
@@ -239,7 +248,12 @@ void LoadScreen::end() {
     if (mix && id > 0) mix->stopVoice(id,0.f);
     pcm.reset();
     video.close();
-    mediaOpen = deferred = false;
+    mediaOpen = false;
+}
+
+void LoadScreen::end() {
+    stopMedia();
+    deferred = false;
     introPath.clear(); introSound.clear();
     on = false; movie = false;
 }
