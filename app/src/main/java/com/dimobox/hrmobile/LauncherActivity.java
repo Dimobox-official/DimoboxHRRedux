@@ -78,7 +78,7 @@ public final class LauncherActivity extends Activity {
         private final Typeface face = Typeface.create("sans-serif-condensed",Typeface.BOLD_ITALIC);
         Brand() {
             super(LauncherActivity.this);
-            setContentDescription("Hard Reset Redux, DIMObox BETA 39");
+            setContentDescription("Hard Reset Redux, DIMObox BETA 39.1");
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         }
         @Override protected void onDraw(Canvas c) {
@@ -88,7 +88,7 @@ public final class LauncherActivity extends Activity {
             p.setTypeface(Typeface.DEFAULT_BOLD); p.setColor(CYAN); p.setTextSize(15);
             p.setLetterSpacing(.10f);
             c.drawRect(5,16,29,19,p);
-            c.drawText("DIMObox  BETA 39",40,23,p);
+            c.drawText("DIMObox  BETA 39.1",40,23,p);
             p.setTypeface(face); p.setLetterSpacing(-.035f); p.setColor(LIGHT);
             p.setTextSize(70);
             p.setTextSize(70 * 341 / p.measureText("HARD RESET"));

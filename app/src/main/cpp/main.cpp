@@ -412,6 +412,11 @@ static bool levelStart(App& a, const std::string& rhm, float* pos, float& yaw) {
             size_t q = blk.find("Orientation = ::Quaternion(");
             if (q != std::string::npos) sscanf(blk.c_str() + q + 27, "%f , %f , %f , %f", &w, &x, &y, &z);
             yaw = 2.f * atan2f(z, w);
+            // Campaign markers use +Y as heading zero, clockwise. The camera
+            // measures counterclockwise from +X. Arena starts select a clear
+            // direction separately, using the unconverted marker rotation.
+            if (dir.find("_surv") == std::string::npos)
+                yaw = 1.570796327f - yaw;
             LOGI("start point (%s): %.2f %.2f %.2f yaw %.1f", f.c_str(), pos[0], pos[1], pos[2], yaw * 57.3f);
             return true;
         }

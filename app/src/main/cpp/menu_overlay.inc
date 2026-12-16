@@ -124,7 +124,7 @@ bool Menu::drawOverlay(int W,int H) {
         quad(0,0,px*3,h,ice,.7f);
         stripes(x,.096f*h,.023f*h,ice);
         text("D I M O B O X",x+.044f*h,.096f*h,.025f*h,muted,0,width*.65f);
-        text("BETA  39",x+width,.096f*h,.025f*h,ice,2,width*.31f);
+        text("BETA  39.1",x+width,.096f*h,.025f*h,ice,2,width*.31f);
         text("HARD RESET",x,.192f*h,.122f*h,white,0,width);
         text("R E D U X",x+.003f*h,.271f*h,.046f*h,orange,0,width*.5f);
         quad(x+.188f*h,h*.271f,width-.188f*h,px,orange,.93f,.04f);
