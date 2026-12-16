@@ -12,6 +12,8 @@
 #include "audio.h"
 #include "collision.h"
 #include "skinned.h"
+#include "avatar_rig.h"
+#include "local_view.h"
 #include "ragdoll.h"
 #include "gorilla_damage.h"
 
@@ -39,6 +41,7 @@ struct EmpConfig {
 };
 
 struct PhysInfo : EmpConfig {
+    float circuitBreak = .05f;
     int inst = -1;
     float m[16];
     bool explosive = false;
@@ -156,6 +159,8 @@ struct MuzzleFx { float pos[3]; float size, grow, rot, life, maxLife, r, g, b; i
 
 class Game {
     friend struct Survival;
+    friend struct Sandbox;
+    friend struct Checkpoint;
 public:
     bool init(const Archives& A, Mixer* mixer, class Scripts* S = nullptr);
     void startMusic(const Archives& A, const std::vector<std::string>& names, const std::string& ambient, float after) {
@@ -192,11 +197,26 @@ public:
     void drawBeams(const float* cam, const float* R, const float* U);
 #ifdef HR_PC
     void testCircuits(Level& level, bool start);
+    int testActivePickups() const {
+        int n=0;
+        for(const auto& p:pickups)if(p.active)++n;
+        return n;
+    }
+    size_t testRobots() const { return enemies.size(); }
     bool testGorilla(Level& level, const float* feet, float yaw, int phase);
     bool testEmp(Level& level, int phase, float* center);
 #endif
     // fwd — направление взгляда; возвращает true, если игрок погиб
     bool update(const Archives& A, Level& lvl, Player& pl, const float* eye, const float* fwd, bool fire, float dt);
+    // 0=classic, 1=first person (also VR), 2=third person, 3=seated.
+    int avatarView = 0;
+    bool avatarExternalItem = false;
+    std::string avatarItemId;
+    bool hasAvatarViewModel() const {
+        return avatarExternalItem && avatarView==1 && !vr && avatarItem.active();
+    }
+    void reloadAvatarItem() { if (avatarExternalItem && avatarView) avatarItem.reload(mix); }
+    float avatarHand[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     void draw(const Archives& A, const float* VP, const float* cam, const float* fog, float fogD, float fogM, const float planes[6][4]);
     // оружие в руках: своя проекция поверх сцены
     void drawWeapon(const Archives& A, float aspect, const float* eye, const float* fwd, const float* fog);
@@ -222,6 +242,7 @@ public:
     void drawWorldFx(const float* VP, const float* cam, const float* right, const float* up);   // снаряды, трассеры
     int collectLights(const float* cam, float (*P)[3], float (*C)[3], float* Rr, int maxN) const;
     void drawBlood(int W, int H, float yaw);   // кровь на экране (hud/blood_big, blood_small, damage_indicator)
+    const GLuint* deathLayers() const { return bloodTex; }
     float gunFov = 58.f;
     bool fxHigh = true;   // частицы и следы: много / мало (настройка)
     int vibMs = 0, vibAmp = 0;   // запрос вибрации за кадр (урон, взрывы рядом)
@@ -352,6 +373,7 @@ private:
     void updateFlyer(Level& lvl, Enemy& e, const EnemyDef& df, const float* eye, float dt);
     void updateEnemyShots(Level& lvl, const Player& pl, float dt);
     void hurtPlayer(float dmg, const float* from);
+    void updatePresses(Level& level,const float* feet);
     const Sfx& voice(int set, int what) const;   // what: 0 пробуждение, 1 атака, 2 боль, 3 смерть, 4 шаг
     GLuint wfxTex[5] = {0, 0, 0, 0, 0};    // flare_g, flare1, sprites/engine, sprites/bird_lightning, sprites/trail_test
     GLuint bloodTex[8] = {}, splatTex = 0; // hud_blood1..4, hud_blood_light1..4, blood_directional_splatter_big
@@ -362,6 +384,7 @@ private:
     void playerHit(float dmg, const float* from);
     void fxQuad(const float* c, const float* ax, const float* ay, GLuint tex, float r, float g, float b, float a, int mirror = 0, const float* uv = nullptr);
     struct PhysObj {
+        float circuitBreak = .05f;
         int inst; float R[9], pos[3], vel[3] = {0, 0, 0}, w[3] = {0, 0, 0}, c[3], r, hz, mass, hp, hpMax, cdRatio, cd;
         float burn = -1, sleep = 0, hitCd = 0; bool explosive, dead = false, ground = false;
         int ent = -1, box = -1, alarmLeft = 0; bool pinned = false, immortal = false, vehicle = false, moved = false;
@@ -515,6 +538,10 @@ private:
     // жёсткое приземление (m_player.nut: HardLanding -> full_jump_landing_hard1): тело героя из
     // characters/player, камера на camera_attachment головы, оружие идёт за правой рукой
     SkinnedModel bodyModel; bool bodyOk = false; const Clip* landClip = nullptr;
+    hr::AvatarRig avatar;
+    hr::LocalView avatarItem;
+    void updateAvatar(const Archives& A, const Player& pl, const float* fwd, float dt);
+    void drawAvatar(const float* cam);
     int boneHead = -1, boneHand = -1;
     float landT = -1, landEye[3] = {0, 0, 0}, landF[2] = {1, 0};
     float landA[16], landKendInv[16], landKend[16], landGendInv[16], landGun[16];

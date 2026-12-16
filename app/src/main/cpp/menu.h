@@ -23,6 +23,7 @@ class Hud;
 struct MenuAction {
     enum Type { None, StartLevel, Exit, Resume, OpenUrl } type = None;
     int level = 0;
+    bool fromCheckpoint = false;
     const char* url = nullptr;   // OpenUrl: ссылка автора
 };
 
@@ -106,7 +107,7 @@ struct DebugFlags { bool god = false, infAmmo = false, noEnemies = false; float 
 
 struct ControlSettings {
     ControlSettings();
-    std::array<int,10> keys;
+    std::array<int,12> keys;
     float vertical = 1.f, deadZone = .15f;
     int sprint = 0; // 0 hold, 1 toggle, 2 automatic
     bool invert = false;
@@ -156,6 +157,7 @@ public:
     std::function<void()> afterScene;
     int vpW = 0;
     bool head = false; float headYaw = 0, headPitch = 0, headFov = 0;   // Cardboard: поворот головы (гироскоп) и обзор вокруг камеры меню   // Cardboard: ширина области вывода (буфер глаза шире раскладки W) — 0 — как W   // после 3D-сцены, до окна меню (постобработка)
+    void openSettings() { activate(4); }
 private:
     struct SliderDrag {
         int pointer = -1, option = -1, page = -1, tick = -1;

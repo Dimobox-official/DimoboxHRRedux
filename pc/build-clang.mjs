@@ -4,7 +4,7 @@ import {existsSync, mkdirSync, readdirSync, cpSync, statSync, readFileSync} from
 import {fileURLToPath} from 'node:url'
 process.chdir(fileURLToPath(new URL('.',import.meta.url)))
 const cc=process.env.CXX || 'C:/Program Files/Windhawk/Compiler/bin/clang++.exe'
-const out='../release_beta39_1/DimoboxHRRedux_PC', eng='../app/src/main/cpp', sq=eng+'/third_party/squirrel'
+const out='../release_beta40/DimoboxHRRedux_PC', eng='../app/src/main/cpp', sq=eng+'/third_party/squirrel'
 const obj='build-clang'
 for (const dir of [obj,out]) mkdirSync(dir,{recursive:true})
 const xr=process.env.HR_OPENXR_SDK||'third_party/openxr'

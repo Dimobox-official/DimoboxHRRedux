@@ -1,6 +1,6 @@
 # Dimobox HR Redux
 
-[Скачать Beta 39.1 для Android ARM64](https://github.com/Dimobox-official/DimoboxHRRedux/releases/download/beta39.1-android/DimoboxHRRedux_beta39_1_arm64_debug.apk) · [Выбор папки и настройки графики](BETA39.md)
+[Скачать Beta 40 для Android ARM64](https://github.com/Dimobox-official/DimoboxHRRedux/releases/download/beta40-android/DimoboxHRRedux_beta40_arm64_debug.apk) · [Песочница и сохранения](BETA40.md) · [Проверка глав](ROUTES40.md) · [Выбор папки и настройки графики](BETA39.md)
 
 В ветке доступны [результаты проверки Beta 37](BETA37.md), [Dimobox Studio и пять бенчмарков](DimoboxEngine/README.md), [сборка SDL для Linux и macOS](desktop/README.md). Готовая браузерная версия Studio собирается задачей Build Dimobox Studio в GitHub Actions. Для ручной сборки в каталоге DimoboxEngine выполните `npm ci`, затем `npm run dist`.
 

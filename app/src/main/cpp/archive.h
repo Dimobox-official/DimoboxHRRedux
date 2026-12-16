@@ -14,6 +14,7 @@ public:
     Archives& operator=(const Archives&) = delete;
     // открывает все pc_arch_*.bin в папке; возвращает число архивов
     int open(const std::string& dir);
+    bool mountExtra(const std::string& path);
     // Takes ownership of every fd, in filename order. On failure closes the entire
     // batch and returns 0 without replacing the current archive set.
     int openFds(std::vector<int> descriptors);

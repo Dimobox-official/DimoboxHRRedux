@@ -160,7 +160,23 @@ struct Touch { int id = -1; float x0 = 0, y0 = 0, x = 0, y = 0; };
 
 #include "terminal_surface.h"
 #include "survival.inc"
+#include "sandbox.h"
+#include "death_art.inc"
 struct App {
+    DeathArt deathArt;
+    struct Defeat {
+        bool on=false, saved=false;
+        int focus=1, picked=-1;
+        float age=0;
+        void move(int d) {
+            do { focus=(focus+d+4)%4; } while(!saved&&focus==0);
+        }
+        void select(int i) { if(age>.38f && i>=0 && i<4 && (i||saved))picked=i; }
+    } defeat;
+    Sandbox sb;
+    bool resumeCheckpoint=false, hdrBuffer=false;
+    int checkpointPending=-1;
+    float checkpointNotice=0;
     Survival survival;
     android_app* app = nullptr;
     EGLDisplay dpy = EGL_NO_DISPLAY; EGLSurface surf = EGL_NO_SURFACE; EGLContext ctx = EGL_NO_CONTEXT;
@@ -286,6 +302,11 @@ static void saveCampaign(App& a) {
     a.saveTime=a.time;
 }
 
+#include "checkpoints.inc"
+#ifdef HR_PC
+#include "campaign_audit.inc"
+#include "path_test.inc"
+#endif
 static void openCampaign(App& a) {
     a.campaignPlaying=false;
     a.saves={};
@@ -316,6 +337,8 @@ static void releaseControls(App& a) {
     a.stick.id = a.look.id = a.fireId = -1;
     a.btnHeld = 0;
 }
+#include "sandbox_world.inc"
+#include "sandbox_render.inc"
 static void openTerminal(App& a) {
     if (!a.gameOk || !a.menuOk || !a.menu.uiFont().ok()) return;
     releaseControls(a);
@@ -672,8 +695,9 @@ struct PropLoader {
         if (pi.snd == 0 && pi.bE <= 0 && pi.bP <= 0) pi.snd = lower(F(e, ext, "HitMaterial").str()) == "concrete" ? 1 : 4;
     }
     void events(const SqVal& e, const std::string& ext, Ent& E) {
-        static const char* EV[] = {"OnUse", "OnBreak", "OnExplode", "OnDamage", "OnActivate", "OnDeactivate", "OnEnter", "OnLeave",
+        static const char* EV[] = {"OnPostSave", "OnUse", "OnBreak", "OnExplode", "OnDamage", "OnActivate", "OnDeactivate", "OnEnter", "OnLeave",
                                    "OnPathCompleted", "OnPathStarted", "OnDestroy", "OnCounterHit", "OnRatioKilled", "OnChildrenDeath",
+                                   "OnAllKilled", "OnBossKilled",
                                    "OnChildrenSpawn", "OnPickup", "OnCollect", "OnLevelStarted", "OnFirstContact", "OnAppear", "OnNKilled",
                                    "OnStartBurning", "OnButtonDisable", "OnButtonEnable", "OnMessageShown", "OnSubtitleEnd", "OnOpen", "OnClose",
                                    "OnBriefingEnd", "OnDissappear", "OnDetonation",
@@ -992,6 +1016,12 @@ struct PropLoader {
         std::string chain0 = tp0 ? tp0->chain : "";
         auto has = [&](const char* k) { return chain0.find(k) != std::string::npos; };
         Ent E; E.name = lower(e.get("ObjectName").str()); E.ext = ext0; E.chain = chain0; E.parent = pent;
+        // QCable.SpawnAgent: the editor marker is not a second transform for
+        // meshes baked in level coordinates. Only movable feeds opt in.
+        if (E.isCable() && !F(e, ext0, "UseMeshPosition").boolean(false)) {
+            memset(world, 0, sizeof world);
+            world[0] = world[5] = world[10] = world[15] = 1.f;
+        }
         memcpy(E.m0, world, 64); memcpy(E.m, world, 64);
         { SqVal aa = F(e, ext0, "AutoActivate"); E.active = aa.valid() ? aa.boolean(false) : false; }
         // Story objects from original level scripts: localization keys are resolved by Menu per level.
@@ -1072,6 +1102,7 @@ struct PropLoader {
             E.blockType = (int)F(e, ext0, "BlockType").num(0);   // 0 игрок и монстры, 1 игрок, 2 только монстры, 3 только трассы
         } else if (has("trigger") && !has("trigger_kill")) {
             E.kind = Ent::Trigger;
+            if (E.fieldTrigger()) E.fieldChildren = F(e,ext0,"ActivateChildrenDependent").boolean(false);
             SqVal vs = F(e, ext0, "Verts");
             float rr = 0;
             for (int i = 0, n = vs.isArray() ? vs.size() : 0; i < n; i++) {
@@ -1313,7 +1344,10 @@ struct PropLoader {
         }
         if (!ext.empty() && !localMesh.valid()) {   // физический предмет: бочки, ящики, баллоны
             const Tpl& t = tpl(ext, 0);
-            bool junk = t.chain.find("junk") != std::string::npos, expl = t.chain.find("explodable") != std::string::npos;
+            // Match the Junk base class, never the map prefix in junkyard_wagon,
+            // junkyard_crane_02 etc. The crane and its load are scripted machinery.
+            bool junk = t.chain.rfind("junk|",0)==0 || t.chain.find("|junk|")!=std::string::npos;
+            bool expl = t.chain.find("explodable") != std::string::npos;
             if ((junk || expl) && !t.physic.empty() && t.meshPhysic != 0 && !t.mesh.empty() && !editorMesh(t.mesh)) {
                 PhysInfo pi; memcpy(pi.m, world, 64);
                 pi.inst = a.level->addPropInstance(a.A, t.mesh, world, false);
@@ -1325,6 +1359,13 @@ struct PropLoader {
                 pi.vehicle = t.chain.find("hovers") != std::string::npos;
                 pi.alarm = F(e, ext, "AlarmTurnOnChance").num(0);
                 blastInfo(e, ext, pi);
+                if (t.chain.find("generator_01_a") != std::string::npos ||
+                    t.chain.find("generator_02_a") != std::string::npos) {
+                    // Delay the break itself. Delays on its outgoing actions begin afterwards.
+                    const float lo = F(e,ext,"OnBreakDelay").num(.05f);
+                    const float hi = F(e,ext,"OnBreakDelay_max").num(lo);
+                    pi.circuitBreak = lo + std::max(0.f,hi-lo) * (rand()%1001) / 1000.f;
+                }
                 if (t.chain.find("emp_barrel") != std::string::npos) {
                     pi.emp = true;
                     pi.empRadius = F(e, ext, "ExplosionRangeHorizontal").num(30.f);
@@ -1430,10 +1471,36 @@ struct PropLoader {
             }
             if (pane && me.mesh && me.inst >= 0) {
                 placed++;
+            } else if (me.ext=="junkyard_wagon") {
+                me.inst = a.level->addPropInstance(a.A,mesh,world,false,!vis);
+                if (me.inst >= 0) {
+                    me.mesh=true; me.visible=vis; ++placed;
+                    a.level->bindWagon(a.A,me.inst,mesh);
+                } else ++failed;
             } else if (ctrl || ref || me.kind == Ent::Barrier || me.kind == Ent::Button || me.isCable() || !vis) {
                 // отдельный экземпляр: может пропасть или двигаться; движущиеся и силовые поля сталкиваются коробкой
-                int id = a.level->addPropInstance(a.A, mesh, world, !ctrl, !vis);   // барьеры — своими треугольниками (коробка по габаритам ворот tk_gate_03 — 36 м невидимой стены)
-                if (id >= 0) { W.ents[self].inst = id; if (ctrl) W.ents[self].box = -2; W.ents[self].visible = vis; placed++; W.ents[self].mesh = true; } else failed++;
+                const bool cable = me.isCable();
+                // A cable belongs to the non-blocking collision group, including moving feeds.
+                int id = a.level->addPropInstance(a.A, mesh, world, !ctrl && !cable, !vis);
+                if (id >= 0) {
+                    me.inst = id; me.visible = vis; me.mesh = true; placed++;
+                    if (cable) {
+                        CableSurface surface;
+                        auto scroll = [&](const char* name, float* uv) {
+                            SqVal v = F(e, ext, name);
+                            if (!v.isArray() || v.size() != 4) return;
+                            for (int j=0; j<4; ++j) uv[j] = v.at(j).num(uv[j]);
+                        };
+                        scroll("UVScrollOn",surface.on);
+                        scroll("UVScrollOff",surface.off);
+                        surface.glow = F(e,ext,"EmissiveWhenOn").num(surface.glow);
+                        surface.idle = F(e,ext,"EmissiveWhenOff").num(surface.idle);
+                        a.level->setCable(id,surface);
+                        a.level->setPowered(id,me.active);
+                        LOGI("cable: #%d %s inst=%d powered=%d scroll=%.2f %.2f %.2f %.2f",self,me.name.c_str(),id,
+                             int(me.active),surface.on[0],surface.on[1],surface.on[2],surface.on[3]);
+                    } else if (ctrl) me.box = -2;
+                } else failed++;
             } else if (a.level->addProp(a.A, mesh, world, true) ||
                        (me.kind == Ent::Generic && !has("explodable") && me.ev.empty() && decorSubstitute(mesh, world))) {
                 placed++;
@@ -1667,6 +1734,7 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
         a.game.prepareTerminalAudio(a.menu.flags.lang);
         a.game.initProjMeshes(a.A, *a.level);
         a.game.attachWorld(&a.world, a.level.get());
+        Checkpoint::watch(a);
         a.world.start();
         if (a.scriptsOk) a.survival.begin(a.A,a.S,hr::chapterId(p),a.menu.flags.noEnemies);
         int chapter=hr::chapterIndex(hr::chapterId(p));
@@ -1870,6 +1938,8 @@ static bool startLevelStep(App& a, int& stage, int& sub) {
         }
     }
 #endif
+    Checkpoint::restore(a);
+    if(Sandbox::isMap(hr::chapterId(p))) { a.sb.quality=a.menu.flags; a.sb.init(a); }
     return true;
 }
 
@@ -1979,6 +2049,7 @@ static bool initGL(App& a) {
         if (n2<=0 || !a.A.count()) { a.startupError=2; return false; }
 #endif
         a.archivesOk = n2 > 0;
+        Sandbox::mount(a);
         LOGI("data dir %s: %d archives, %zu files", dir.c_str(), n2, a.A.count());
         for (auto& p : a.A.list("data/levels/", ".rhm")) {
             // только основная геометрия: data/levels/<уровень>/<файл>.rhm
@@ -2069,6 +2140,9 @@ static std::string levelDirName(const std::string& p) {   // data/levels/level2/
 }
 // загрузка уровня с экраном загрузки: intro — ролик before_<уровень> (из меню), иначе loading_N (после смерти)
 static void releaseLevel(App& a) {
+    a.defeat={};a.checkpointNotice=0;
+    a.world.checkpointCall={};
+    a.sb.close(a);
     // No collision worker, callback or renderer may outlive its Level.
     loadJoin();
     pendingProps.reset();
@@ -2098,7 +2172,10 @@ static void beginLoad(App& a, bool intro) {
     LOGI("loading: %s (%s)", lvl.c_str(), intro ? "интро" : "loading");
 }
 
+static void vrSandboxDestroy();
 static void termGL(App& a) {
+    vrSandboxDestroy();
+    a.deathArt.destroy();
     loadJoin();
     saveCampaign(a); a.campaignPlaying=false;
     if(a.introIdx>=0) a.introIdx=-2;
@@ -2135,6 +2212,8 @@ static void uiRect(App& a, float x, float y, float w, float h, float r, float g,
 }
 
 // Coordinates are in panel heights, shared by drawing, hover and touch.
+#include "sandbox_menu.inc"
+#include "defeat.inc"
 struct TerminalLayout {
     float x, y, s;
     TerminalLayout(float width, float height, bool surface=false) {
@@ -2427,6 +2506,8 @@ static void drawUI(App& a, float progress, bool eye = false) {
     } else
 #endif
     drawStoryHud(a,a.W,a.H);
+    if(a.checkpointNotice>a.time&&!a.inMenu) a.deathArt.save(a.A,a.W,a.H,2.5f-(a.checkpointNotice-a.time));
+    if(a.sb.active&&a.level&&a.level->ready())a.sb.drawMenu(a,a.W,a.H);
     glBindVertexArray(0); glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
 }
 
@@ -2448,6 +2529,22 @@ static void padPoll(App& a, float dt) {
     a.padSx = a.padSy = 0; a.padFire = false;
     if (!p.active) { a.padDir = 0; return; }
     if (a.introIdx >= 0 || a.load.active()) { if (pr || rtPress) a.load.tap(); return; }
+    if(a.defeat.on&&!a.inMenu){
+        if(pr&PAD_UP)a.defeat.move(-1);
+        if(pr&PAD_DOWN)a.defeat.move(1);
+        if(pr&PAD_A)a.defeat.select(a.defeat.focus);
+        return;
+    }
+    if(a.sb.active&&!a.inMenu) {
+        if(pr&PAD_BACK){a.sb.toggle(a);return;}
+        if(a.sb.open){
+            for(auto k:{std::pair<uint32_t,int>{PAD_A,AKEYCODE_ENTER},{PAD_B,AKEYCODE_ESCAPE},{PAD_UP,AKEYCODE_DPAD_UP},
+                {PAD_DOWN,AKEYCODE_DPAD_DOWN},{PAD_LEFT,AKEYCODE_DPAD_LEFT},{PAD_RIGHT,AKEYCODE_DPAD_RIGHT},
+                {PAD_LB,AKEYCODE_Q},{PAD_RB,AKEYCODE_E}})if(pr&k.first){a.sb.key(a,k.second);break;}
+            return;
+        }
+        if(pr&PAD_X)a.sb.interact(a);
+    }
     if (a.inMenu && a.menuOk) {   // меню: крестовина/стик — выбор (с автоповтором), A — выбрать, B — назад, Start — продолжить
         int dir = ((b & PAD_UP) || p.ly < -0.6f) ? 1 : ((b & PAD_DOWN) || p.ly > 0.6f) ? 2 : ((b & PAD_LEFT) || p.lx < -0.6f) ? 5 : ((b & PAD_RIGHT) || p.lx > 0.6f) ? 6 : 0;
         if (dir && (dir != a.padDir || (a.padRep -= dt) <= 0)) { a.menu.key(dir); a.padRep = dir != a.padDir ? 0.4f : 0.12f; }
@@ -2598,17 +2695,37 @@ static void toggleNoclip(App& a) {
 }
 
 // буфер кадра 3D-сцены (масштаб разрешения, свечение, цветокоррекция зоны); false — не вышло
+static DebugFlags frameSettings(const App& a) {
+    if(!a.sb.active||a.inMenu)return a.menu.flags;
+    auto f=a.sb.quality;
+    f.reflection=a.sb.reflect;
+    if(!a.sb.reflect){ f.ssr=0;f.reflectGain=0; }
+    if(a.sb.rain){
+        f.wetness=std::max(f.wetness,.72f);
+        f.drops=std::max(f.drops,.62f);
+    }
+    if(f.vignetteAmount>.01f)f.look.enabled=true;
+    if(f.bloom)f.glow=std::max(.55f,f.glow);
+    if(!a.sb.post){
+        f.bloom=f.fxaa=f.grain=f.vignette=f.look.enabled=false;
+        f.sharpness=f.drops=f.vignetteAmount=f.ao=f.ssr=0;
+        f.contrast=f.exposure=f.saturation=1;
+    }
+    return f;
+}
 #include "depth_fx.inc"
 static bool postBegin(App& a, float scale) {
         int fw = std::max(16, (int)(a.W * scale)), fh = std::max(16, (int)(a.H * scale));
         const bool depthFx=wantDepthFx(a);
-        if (!a.fbo || fw != a.fbW || fh != a.fbH || depthFx!=a.depthFxReady) {
+        const bool hdr=a.sb.active&&!a.inMenu&&a.sb.post&&a.sb.hdr;
+        if (!a.fbo || fw != a.fbW || fh != a.fbH || depthFx!=a.depthFxReady || hdr!=a.hdrBuffer) {
             if (a.fbo) { glDeleteFramebuffers(1, &a.fbo); glDeleteRenderbuffers(2, a.fbRb); }
             a.releaseDepthTargets();
             glGenFramebuffers(1, &a.fbo); glGenRenderbuffers(2, a.fbRb);
             if (a.fbTex) glDeleteTextures(1, &a.fbTex);
             glGenTextures(1, &a.fbTex); glBindTexture(GL_TEXTURE_2D, a.fbTex);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, fw, fh, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexImage2D(GL_TEXTURE_2D, 0, hdr?GL_RGBA16F:GL_RGBA8, fw, fh, 0, GL_RGBA, hdr?GL_HALF_FLOAT:GL_UNSIGNED_BYTE, nullptr);
+            a.hdrBuffer=hdr;
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             a.blW = std::max(8, fw / 4); a.blH = std::max(8, fh / 4);
@@ -2635,6 +2752,10 @@ static bool postBegin(App& a, float scale) {
                 glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, a.fbRb[1]);
             }
             if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                if(hdr){
+                    a.sb.hdr=false;LOGI("sandbox: RGBA16F unavailable, using RGBA8");
+                    return postBegin(a,scale);
+                }
                 LOGI("fbo incomplete, drawing to display"); a.renderScale = 1.f; a.fboFail = true;
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 glViewport(0,0,a.W,a.H);
@@ -2702,6 +2823,7 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
                 " uniform vec3 uTint; uniform vec4 uImg; uniform vec3 uSatC; uniform vec4 uVig; uniform float uTime; uniform vec4 uLens; out vec4 o;"
                 R"(
                 uniform vec4 uStyle; // sharpen, exposure, saturation, lens drops
+                uniform float uFloatTarget;
                 uniform vec3 uFinish; // FXAA, contrast delta, additional vignette
                 uniform vec4 uBalance; // RGB gains and inverse gamma
                 uniform vec4 uTone;    // vibrance, shadows, highlights, grade enabled
@@ -2799,6 +2921,7 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
                 vec3 g = uK > 0.0 ? texture(uB, uv).rgb * uTint * uK : vec3(0.0);
                 )"
                 " c = max(c, 1.0 - (1.0 - c) * (1.0 - g));"
+                " if(uFloatTarget>0.5){float v=max(c.r,max(c.g,c.b));if(v>.74)c*=(.74+.26*(1.-exp(-3.846*(v-.74))))/v;}"
                 " if (uImg.w > 0.5) { c = clamp(pow(c * 2.0, vec3(uImg.x)) * pow(0.5, uImg.y), 0.0, 1.0);"
                 "  if (uVig.x != 0.0) { vec2 d = vUV - 0.5; float v = clamp(dot(d, d) * uVig.x + uVig.y, 0.0, 1.0); c *= v * v; }"
                 "  if (uVig.z > 0.0) { float n = fract(sin(dot(vUV, vec2(12.9898, 78.233)) * 7.0 + fract(uTime * 3.7) * 6.2832) * 43758.5453) - 0.5;"
@@ -2842,7 +2965,7 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
         glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE);
         glBindVertexArray(a.blVao);
         glActiveTexture(GL_TEXTURE0);
-        const auto& fx = a.menu.flags;
+        const auto fx=frameSettings(a);
         bool bloom = fx.bloom && fx.glow > 0;
         // 1) яркое в 1/4
         if (bloom) {
@@ -2865,6 +2988,7 @@ static void postEnd(App& a, const AreaLight* zone, bool stereo) {
             bool ar = zone != nullptr;
             AreaLight dflt; const AreaLight& Z = ar ? *zone : dflt;
             glUniform1f(glGetUniformLocation(a.blProg[2], "uK"), bloom ? Z.glowStr * 1.6f * fx.glow : 0.f);
+            glUniform1f(glGetUniformLocation(a.blProg[2],"uFloatTarget"),float(a.hdrBuffer));
             glUniform4f(glGetUniformLocation(a.blProg[2],"uStyle"),fx.sharpness,fx.exposure,fx.saturation,(stereo || a.inMenu) ? 0.f : fx.drops*a.rainExposure);
             const bool finish=!stereo && (!a.inMenu || a.menu.previewLook());
             const bool custom=finish && fx.look.enabled;
@@ -2945,9 +3069,10 @@ static void frame(App& a) {
     if (testObjectives || testSurvival) dt = .1f;
     const bool testGorilla=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"gorilla");
     const bool testEmp=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"emp");
+    const bool testSandbox=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"sandbox");
     const bool testNovak=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"novak");
     if (testNovak) dt = .1f;
-    if (testPower || testTerminal || testGorilla || testEmp) dt = 1.f/30.f;
+    if (testPower || testTerminal || testGorilla || testEmp || testSandbox) dt = 1.f/30.f;
 #endif
     a.last = now;
     a.time += dt;
@@ -3059,7 +3184,7 @@ static void frame(App& a) {
         }
         if (act.type == MenuAction::Exit) { LOGI("menu: exit"); ANativeActivity_finish(a.app->activity); }
         else if (act.type == MenuAction::Resume && a.level) {
-            if (a.gameOk) {
+            if (a.gameOk&&!a.sb.active) {
                 a.game.god = a.menu.flags.god; a.game.infAmmo = a.menu.flags.infAmmo;
                 a.game.setUnlockAll(a.menu.flags.unlockAll);
             }
@@ -3069,13 +3194,16 @@ static void frame(App& a) {
         }
         else if (act.type == MenuAction::StartLevel) {
             a.inMenu = false; a.levelIdx = act.level;
+            a.resumeCheckpoint=act.fromCheckpoint;
+            if(!act.fromCheckpoint && act.level>=0 && act.level<int(a.levels.size()) &&
+                hr::chapterIndex(hr::chapterId(a.levels[act.level]))<hr::chapterCount) Checkpoint::discard(a);
 #ifdef HR_PC
             if (const char* lv = getenv("HR_LEVEL"))   // отладка: сразу нужный уровень (имя папки)
                 for (size_t i = 0; i < a.levels.size(); i++) if (levelDirName(a.levels[i]) == lv) a.levelIdx = (int)i;
 #endif
             a.mixer.dropHeld();
             LOGI("menu: start level %d (god %d, ammo %d, no enemies %d)", act.level, a.menu.flags.god, a.menu.flags.infAmmo, a.menu.flags.noEnemies);
-            beginLoad(a, true);
+            beginLoad(a, !act.fromCheckpoint);
             a.last = std::chrono::steady_clock::now();
         }
         return;
@@ -3123,10 +3251,55 @@ static void frame(App& a) {
         if (go) { a.load.end(); a.last = std::chrono::steady_clock::now(); LOGI("loading: игра"); }
         return;
     }
+    if(a.defeat.on){
+        auto& d=a.defeat;d.age+=dt;
+        if(vrOn){
+            vrReadHands(dt);
+            if(gVr.h[0].b1P)d.move(-1);
+            if(gVr.h[1].b1P)d.move(1);
+            if(gVr.h[1].trigP)d.select(d.focus);
+            vrScreenTarget();
+        }
+#ifdef HR_PC
+        bool testDeath=getenv("HR_SMOKE")&&getenv("HR_TEST_UI")&&!strcmp(getenv("HR_TEST_UI"),"death");
+        bool testResume=getenv("HR_SMOKE")&&getenv("HR_TEST_UI")&&!strcmp(getenv("HR_TEST_UI"),"resume");
+        if(testDeath||testResume)d.age=1.5f;
+        if(testResume){
+            defeatTap(a,a.W*.5f,a.H*.46f,a.W,a.H);
+            LOGI("resume menu: saved=%d picked=%d",d.saved,d.picked);
+            if(d.picked<0)d.picked=1;
+        }
+#endif
+        drawDefeat(a,vrOn?gVr.scrW:a.W,vrOn?gVr.scrH:a.H);
+#if defined(HR_PC) && defined(_WIN32)
+        if(testDeath||testResume){extern void pcTestShot(const char*);pcTestShot("death");}
+#endif
+        if(vrOn)vrScreenPresent(a);else eglSwapBuffers(a.dpy,a.surf);
+#ifdef HR_PC
+        if(testDeath){
+            defeatTap(a,a.W*.5f,a.H*.57f,a.W,a.H);
+            LOGI("death test: restart=%d GL=%x",d.picked==1,glGetError());
+            d={};return;
+        }
+#endif
+        int pick=d.picked;d.picked=-1;
+        if(pick==0||pick==1){
+            if(pick==1&&a.campaignPlaying)Checkpoint::discard(a);
+            a.resumeCheckpoint=pick==0;
+            a.mixer.dropHeld();beginLoad(a,false);gVr.gameInit=false;
+        }else if(pick==2){
+            pauseToMenu(a);a.menu.openSettings();
+        }else if(pick==3){
+            saveCampaign(a);a.campaignPlaying=false;
+            a.game.stopSounds();a.game.stopMusic();a.mixer.dropHeld();resetStory(a);
+            releaseLevel(a);a.inMenu=true;gVr.gameInit=false;a.menu.enter(false);
+        }
+        return;
+    }
     float progress = 1.f;
     if (a.level && !a.level->ready()) progress = a.level->loadStep(a.A, 30);
     // Unknown transitions must not send players to an unrelated survival map.
-    if (a.world.levelDone && a.level && !a.inMenu) {
+    if (a.world.levelDone && a.level && !a.inMenu && !a.defeat.on) {
         static float endT = 0; endT += dt;
         if (endT > 2.f) {
             endT = 0;
@@ -3134,6 +3307,7 @@ static void frame(App& a) {
             a.world.levelDone = false;
             const int current=hr::chapterIndex(hr::chapterId(a.levels[a.levelIdx]));
             if(current<hr::chapterCount){
+                Checkpoint::discard(a);
                 a.menu.campaign.completed|=1u<<current;
                 saveCampaign(a);
                 if(nx.empty() && current+1<hr::chapterCount) nx=hr::chapterIds[current+1];
@@ -3159,13 +3333,14 @@ static void frame(App& a) {
     }
     if (vrOn) {   // VR-игра: свой ход, руки и стерео; без уровня — тёмный экран
         gVr.scrSet = false;
+        if(a.sb.active && vrSandboxMenu(a,dt))return;
         if (a.level && a.level->ready() && a.gameOk && !a.fly && vrGameUpdate(a, dt)) { vrGameRender(a, dt); return; }
         gVr.scrSet = true; vrScreenTarget(); vrScreenPresent(a);
         return;
     }
 
     {   // мышь: захват в игре, обзор, кнопки, колесо
-        int want = (!a.inMenu && !a.upgradeOpen && !a.load.active() && a.introIdx < 0) ? 1 : 0;
+        int want = (!a.inMenu && !a.upgradeOpen && !a.sb.open && !a.load.active() && a.introIdx < 0) ? 1 : 0;
         if (want != a.captureSent) { a.captureSent = want; setMouseCapture(a.app, want != 0); }
         float mdx = gMouseDx.exchange(0.f), mdy = gMouseDy.exchange(0.f), mw = gMouseWheel.exchange(0.f);
         int mb = gMouseBtn.load();
@@ -3173,7 +3348,11 @@ static void frame(App& a) {
             float k = 0.0022f * a.menu.flags.sens;
             a.yaw -= mdx * k; a.pitch -= mdy * k * a.menu.controls.yFactor();
             a.pitch = std::max(-1.5f, std::min(1.5f, a.pitch));
-            if ((mb & 2) && !(a.mBtnPrev & 2)) a.dashReq = true;           // ПКМ — рывок
+            if ((mb & 2) && !(a.mBtnPrev & 2)) {
+                if(a.sb.held>=0)a.sb.grab(a,true);
+                else if(a.sb.ride<0)a.dashReq=true;
+            }
+            if(a.sb.held>=0){a.sb.distance=std::clamp(a.sb.distance+mw,2.4f,24.f);mw=0;}
             if ((mb & 4) && !(a.mBtnPrev & 4) && a.gameOk) a.game.cycleWeapon();   // колёсико-кнопка — CLN/NRG/катана
             a.wheelAcc += mw;
             while (a.wheelAcc >= 1.f) { a.wheelAcc -= 1.f; if (a.gameOk) a.game.nextMode(-1); }
@@ -3182,6 +3361,7 @@ static void frame(App& a) {
         a.mBtnPrev = mb;
     }
     // движение
+    if(a.sb.open)dt=0.f;
     float fwd[3] = {cosf(a.pitch) * cosf(a.yaw), cosf(a.pitch) * sinf(a.yaw), sinf(a.pitch)};
     float right[3] = {sinf(a.yaw), -cosf(a.yaw), 0};
     float speed = (a.fast ? 30.f : 7.f) * dt;
@@ -3238,7 +3418,8 @@ static void frame(App& a) {
         if (a.sprint && a.dashT <= 0) a.fovKick += (0.45f - a.fovKick) * std::min(1.f, dt * 5);   // SprintFovMultiplier
         bool wasAir = !a.player.onGround; float vz0 = a.player.vel[2];
         const float ox=a.player.pos[0], oy=a.player.pos[1], oz=a.player.pos[2];
-        a.player.update(a.level->col, dt, wish, true, a.jumpReq);
+        if(a.sb.ride>=0)a.sb.drive(a,wish,sx,sy,dt);
+        if(!a.sb.open)a.player.update(a.level->col, dt, wish, true, a.jumpReq);
         stuckWatch(a, wish, dt);
         // приземление: Fall_SoftLanding 5 м/с, Fall_HardLanding 15 м/с — камера проседает и пружинит
         if (wasAir && a.player.onGround && vz0 < -5.f) {
@@ -3277,15 +3458,18 @@ static void frame(App& a) {
             if (a.menu.flags.vibro && a.vibCd <= 0) { vibrate(a.app, a.game.vibMs, a.game.vibAmp); hrPadRumble(std::min(1.f, a.game.vibAmp / 255.f), a.game.vibMs); a.vibCd = 0.12f; }
             a.game.vibMs = a.game.vibAmp = 0;
         }
-        if (a.gameOk && a.game.update(a.A, *a.level, a.player, a.cam, fwd, !a.upgradeOpen && (a.fireId >= 0 || a.kFire || a.padFire || (gMouseBtn.load() & 1)), a.upgradeOpen ? 0.f : dt)) {
-            LOGI("player died, restart");
-            beginLoad(a, false);
+        const bool fire=a.fireId>=0||a.kFire||a.padFire||(gMouseBtn.load()&1);
+        if(a.sb.active)a.sb.tick(a,a.cam,fwd,fire,dt);
+        const bool canShoot=!a.upgradeOpen&&!a.sb.open&&!a.sb.lockFire&&a.sb.ride<0&&a.sb.item!=Sandbox::Phys&&a.sb.item!=Sandbox::Tool;
+        if (a.gameOk && !a.sb.open && a.game.update(a.A,*a.level,a.player,a.cam,fwd,canShoot&&fire,a.upgradeOpen?0.f:dt)) {
+            showDefeat(a);
             return;
         }
         if (a.gameOk) {
             float previous[3]; memcpy(previous, a.player.pos, sizeof previous);
             float oldYaw = a.yaw;
             a.world.update(dt, a.player.pos, a.cam, fwd, &a.yaw);
+            Checkpoint::tick(a);
             if (!a.upgradeOpen) a.survival.update(a.game,a.world,a.player.pos,dt);
             for (int k = 0; k < 3; ++k) a.cam[k] += a.player.pos[k] - previous[k];
             if (a.yaw != oldYaw) {
@@ -3314,7 +3498,7 @@ static void frame(App& a) {
     // 3D-сцена рисуется в буфер пониже разрешения (свет считается на каждый пиксель), затем растягивается на экран;
     // кнопки и надписи — в полном разрешении
     bool scaled = false;
-    const auto& quality = a.menu.flags;
+    const auto quality=frameSettings(a);
     const bool wetCamera = a.gameOk && a.level && (quality.wetness>0 || quality.drops>0) &&
         a.game.rainExposed(*a.level,a.cam);
     const float targetExposure=wetCamera?1.f:0.f;
@@ -3340,14 +3524,16 @@ static void frame(App& a) {
             a.scaleClock = 0; a.scaleFrames = 0;
         }
     }
-    const bool areaFx=areaEffects(a.level.get(),quality);
-    bool wantFbo = !a.fboFail && (a.renderScale < 0.99f || quality.bloom || areaFx || a.cardboard || wantDepthFx(a) || needsFinish(quality));
+    const bool areaFx=(!a.sb.active||a.sb.post)&&areaEffects(a.level.get(),quality);
+    bool wantFbo = !a.fboFail && (a.renderScale < 0.99f || quality.bloom || areaFx || a.cardboard || wantDepthFx(a) || needsFinish(quality) ||
+        (a.sb.active&&a.sb.post&&a.sb.hdr));
     if (a.level && a.level->vertCount && wantFbo) scaled = postBegin(a, a.renderScale);
     if (a.level) {
         a.level->postGrade = scaled && areaFx;
         setSceneLook(*a.level,quality.look.enabled ? quality.look : LookSettings{});
     }
     float camBase[3]; memcpy(camBase, a.cam, 12);
+    a.sb.camera(a,fwd);
     float viewF[3] = {fwd[0], fwd[1], fwd[2]};
     float lOff[3] = {0, 0, 0}, lYaw = 0, lPitch = 0, lRoll = 0;
     bool landView = a.gameOk && !a.fly && a.game.landingView(lOff, lYaw, lPitch, lRoll);
@@ -3441,6 +3627,7 @@ static void frame(App& a) {
         a.level->shadowMode = quality.shadowMode;
         a.level->matTime = fmodf(a.time, 600.f);
         a.level->updateSunShadow(a.cam);
+        a.sb.drawSky(VP,a.cam,a.time);
         a.level->draw(VP, a.cam, pl, drawn, tris);
         {   // ореолы ламп: оси камеры из строк матрицы вида
             float R[3] = {V[0], V[4], V[8]}, U[3] = {V[1], V[5], V[9]};
@@ -3473,6 +3660,7 @@ static void frame(App& a) {
         }
         if (a.gameOk) {
             a.game.draw(a.A, VP, a.cam, a.level->fogColor, a.level->fogD(), a.level->fogM(), pl);
+            a.sb.render(a,VP,a.cam,viewF);
             if (scaled && a.depthFxReady) applyDepthFx(a, P, V);
             {
                 float R3[3] = {V[0], V[4], V[8]}, U3[3] = {V[1], V[5], V[9]};
@@ -3502,6 +3690,77 @@ static void frame(App& a) {
 #ifdef HR_PC
     if (getenv("HR_SMOKE") && a.level && a.level->ready() && a.gameOk) {
         static int frames = 0;
+        if(testSandbox&&a.sb.active){
+            auto& sb=a.sb;
+            static int prop=-1;
+            static bool grabOK=false,frozen=false,removed=false,boarded=false;
+            if(frames==0)sb.toggle(a);
+#ifdef _WIN32
+            extern void pcTestShot(const char*);
+            if(frames==2)pcTestShot("tools");
+            if(frames==7)pcTestShot("phys");
+            if(frames==14)pcTestShot("hold");
+            if(frames==18)pcTestShot("tool");
+            if(frames==31)pcTestShot("car");
+            if(frames==42)pcTestShot("third");
+            if(frames==53)pcTestShot("view");
+            if(frames==62)pcTestShot("night");
+#endif
+            if(frames==3){sb.action(a,0);prop=sb.place(a,Sandbox::Crate);a.pitch=-.275f;}
+            if(frames==8)a.kFire=true;
+            if(frames==14){grabOK=sb.held>=0&&sb.held==prop;sb.grab(a,true);frozen=prop>=0&&sb.props[prop].fixed;a.kFire=false;sb.choose(a,Sandbox::Tool);}
+            if(frames==18)a.kFire=true;
+            if(frames==20){removed=sb.activeCount()==0;a.kFire=false;sb.choose(a,-1);a.pitch=0;}
+            if(frames==22){
+                int idx=sb.place(a,Sandbox::Car);
+                if(idx>=0){auto& car=sb.props[idx];a.player.pos[0]=car.p[0]+2*cosf(a.yaw+1.57f);a.player.pos[1]=car.p[1]+2*sinf(a.yaw+1.57f);sb.interact(a);boarded=idx==sb.ride;}
+                a.kF=true;
+            }
+            if(frames==33){a.kF=false;if(sb.ride>=0)sb.interact(a);sb.third=true;a.pitch=-.13f;}
+            if(frames==43){sb.third=false;sb.choose(a,Sandbox::Compact);}
+            if(frames==54){sb.tab=3;sb.action(a,0);sb.action(a,1);}
+            if(frames==63)LOGI("sandbox test: grab=%d fixed=%d remove=%d vehicle=%d left=%d view=%d rain=%d unlock=%d",grabOK,frozen,removed,boarded,sb.ride<0,a.game.hasAvatarViewModel(),a.game.rainEnabled(),a.game.slotThreeAvailable());
+            if(frames==64){sb.tab=3;sb.action(a,8);sb.action(a,2);}
+            if(frames==65){
+                bool off=!a.hdrBuffer&&!frameSettings(a).bloom&&!frameSettings(a).fxaa;
+                sb.action(a,2);sb.action(a,4);
+                sb.tab=5;sb.action(a,0);sb.action(a,1);
+                int pickups=0;
+                for(int i=3;i<=5;i++){a.yaw+=.34f;sb.action(a,i);}
+                pickups=a.game.testActivePickups();
+                sb.tab=2;
+                for(int i=0;i<6;i++){sb.action(a,i);a.yaw-=.30f;}
+                LOGI("sandbox spawn: robots=%zu pickups=%d god=%d ammo=%d off=%d",a.game.testRobots(),pickups,a.game.god,a.game.infAmmo,off);
+            }
+            if(frames==68){
+                LOGI("sandbox target: rgba8=%d",!a.hdrBuffer);sb.tab=3;sb.action(a,4);
+            }
+            if(frames==73){
+                LOGI("sandbox target: floating=%d",a.hdrBuffer);
+#ifdef _WIN32
+                pcTestShot("robots");
+#endif
+            }
+        }
+        if(frames==0 && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"route")){
+            campaignAudit(a);pathTest(a);
+        }
+        if(getenv("HR_TEST_UI")&&!strcmp(getenv("HR_TEST_UI"),"resume")){
+            if(frames==2){
+                // This path is inside the isolated smoke directory. Never load the user's progress.
+                a.saves.base="save/beta40-smoke-";
+                a.game.health=47.f;
+                for(int i=0;i<int(a.world.ents.size());i++)if(Checkpoint::marker(a.world.ents[i])&&!a.world.ents[i].destroyed){
+                    a.world.call(i,"Activate()");Checkpoint::tick(a);break;
+                }
+            }
+            if(frames==4)a.game.health=0.f;
+            if(frames==6)LOGI("resume test: health=%.1f ok=%d",a.game.health,a.game.health==47.f);
+        }
+        if(frames==4 && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"checkpoint")) {
+            Checkpoint::test(a); a.checkpointNotice=a.time+2.25f;
+        }
+        if(frames==4 && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"death")) showDefeat(a);
         if(frames==4 && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"factory")) {
             auto& w=a.world;
             bool inside=levelDirName(a.levels[a.levelIdx])=="dlc1_factory_inside";
@@ -3617,7 +3876,7 @@ static void frame(App& a) {
         if (testTerminal && frames==36) a.upgradeSel=1;
         const bool objectiveReady = a.objectiveRemaining > 0.f && a.objectiveRemaining <= 4.2f;
         if (testSurvival && frames==69) a.survival.testAdvance(a.game,a.world,a.player.pos);
-        if (++frames == (testSurvival ? 84 : testNovak ? 84 : testEmp ? 48 : testGorilla ? 72 : testPower ? 45 : testTerminal ? 65 : testObjectives ? 250 : 12) ||
+        if (++frames == (testSandbox ? 77 : testSurvival ? 84 : testNovak ? 84 : testEmp ? 48 : testGorilla ? 72 : testPower ? 45 : testTerminal ? 65 : testObjectives ? 250 : 12) ||
             (testObjectives && objectiveReady)) {
             if (testObjectives) LOGI("smoke: objectives %s title=%s status=%d tasks=%zu queue=%zu looks=%zu time=%.2f",
                 objectiveReady ? "visible" : "timeout", a.objective.title.c_str(), (int)a.objective.status,
@@ -3707,7 +3966,24 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
             }
             return 1;
         }
+        if(a.defeat.on){
+            if(dn&&(kc==AKEYCODE_DPAD_UP||kc==AKEYCODE_W))a.defeat.move(-1);
+            if(dn&&(kc==AKEYCODE_DPAD_DOWN||kc==AKEYCODE_S||kc==AKEYCODE_TAB))a.defeat.move(1);
+            if(first&&(kc==AKEYCODE_ENTER||kc==AKEYCODE_SPACE))a.defeat.select(a.defeat.focus);
+            if(first&&(kc==AKEYCODE_ESCAPE||kc==AKEYCODE_BACK))a.defeat.focus=3;
+            return 1;
+        }
         const int mapped = a.menu.controls.gameKey(kc);
+        if(a.sb.active){
+            if(mapped==AKEYCODE_B){if(first)a.sb.toggle(a);return 1;}
+            if(a.sb.open){if(first)a.sb.key(a,kc);return 1;}
+            if(mapped==AKEYCODE_T){if(first)a.sb.third=!a.sb.third;return 1;}
+            if(mapped==AKEYCODE_E){if(first)a.sb.interact(a);return 1;}
+            if(mapped==AKEYCODE_U)return 1;
+            if(!mapped&&kc==AKEYCODE_R){if(first)a.game.reloadAvatarItem();return 1;}
+            if(first&&(kc==AKEYCODE_4||kc==AKEYCODE_5)){a.sb.choose(a,kc==AKEYCODE_4?Sandbox::Phys:Sandbox::Tool);return 1;}
+            if(first&&((kc>=AKEYCODE_1&&kc<=AKEYCODE_3)||kc==AKEYCODE_Q||kc==AKEYCODE_TAB||kc==AKEYCODE_X||kc==AKEYCODE_Z))a.sb.choose(a,-1);
+        }
         if (a.upgradeOpen) {
             if (first) {
                 if (kc == AKEYCODE_ESCAPE || kc == AKEYCODE_BACK || mapped == AKEYCODE_U) a.upgradeOpen = false;
@@ -3779,6 +4055,18 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
             return 1;
         }
         if (a.load.active()) { a.load.tap(); return 1; }
+        if(a.defeat.on){
+            if(code==AMOTION_EVENT_ACTION_DOWN)defeatTap(a,x,y,a.W,a.H);
+            return 1;
+        }
+        if(a.sb.active){
+            x=cbMenuX(a,x);
+            if(a.sb.open){if(code==AMOTION_EVENT_ACTION_DOWN)a.sb.tap(a,x,y);return 1;}
+            int hit=sbButton(a.W,a.H,x,y);
+            if(hit==0){a.sb.toggle(a);return 1;}
+            if(hit==1){a.sb.third=!a.sb.third;return 1;}
+            if(hit==2){a.sb.interact(a);return 1;}
+        }
         if (a.upgradeOpen) {
             int idx = terminalHit(a,cbMenuX(a,x),y);
             if (idx >= 0 && idx < 3) {
@@ -3800,8 +4088,8 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
             if (!a.fly) { a.player.pos[0] = a.cam[0]; a.player.pos[1] = a.cam[1]; a.player.pos[2] = a.cam[2] - Player::eye; a.player.vel[2] = 0; }
         }
         else if (b == 1) { a.btnHeld = 1; a.jumpReq = true; }
-        else if (b == 5) a.game.cycleWeapon();
-        else if (b == 6) a.game.nextMode(1);
+        else if (b == 5) {if(a.sb.active)a.sb.choose(a,-1);a.game.cycleWeapon();}
+        else if (b == 6) {if(a.sb.active)a.sb.choose(a,-1);a.game.nextMode(1);}
         else if (b == 4) { a.fireId = id; if (a.look.id < 0) a.look = Touch{id, x, y, x, y}; }
         else if (x < a.W * 0.45f && a.stick.id < 0) a.stick = Touch{id, x, y, x, y};
         else if (a.look.id < 0) a.look = Touch{id, x, y, x, y};

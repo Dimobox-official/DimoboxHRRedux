@@ -542,15 +542,22 @@ void SkinnedModel::rebuild() {
     // serves every instance, regardless of which pieces are still attached.
     std::vector<uint16_t> packed;
     auto buildGroups = [&](std::vector<Group>& out, bool body) {
-        std::map<std::tuple<GLuint, GLuint, uint8_t>, std::vector<uint16_t>> byTex;
+        std::map<std::tuple<GLuint, GLuint, uint8_t, uint8_t>, std::vector<uint16_t>> byTex;
         for (const auto& s : subs) {
             if (!s.visible || !s.tex || s.fx || (body && s.debris) || s.iStart + 3 * s.triCount > allInd.size()) continue;
-            auto& v = byTex[{s.tex, s.ntex, s.part}];
+            uint8_t views = Standard;
+            if (localAvatar) {
+                const std::string name = lower(s.name);
+                views = FullAvatar;
+                if (name == "mesh_body" || name == "mesh_body_lower") views |= Standard;
+                if (name == "mesh_body_lower") views |= Legs;
+            }
+            auto& v = byTex[{s.tex, s.ntex, s.part, views}];
             v.insert(v.end(), allInd.begin() + s.iStart, allInd.begin() + s.iStart + 3 * s.triCount);
         }
         out.clear();
         for (const auto& kv : byTex) {
-            out.push_back({std::get<0>(kv.first), (uint32_t)packed.size(), (uint32_t)kv.second.size(), std::get<1>(kv.first), std::get<2>(kv.first)});
+            out.push_back({std::get<0>(kv.first), (uint32_t)packed.size(), (uint32_t)kv.second.size(), std::get<1>(kv.first), std::get<2>(kv.first), std::get<3>(kv.first)});
             packed.insert(packed.end(), kv.second.begin(), kv.second.end());
         }
     };
@@ -651,7 +658,7 @@ void SkinRenderer::drawPieces(const SkinnedModel& m, const std::vector<float>& p
     glBindVertexArray(0);
 }
 
-void SkinRenderer::draw(const SkinnedModel& m, const float* model, const std::vector<float>& palette, float flash, bool bodyOnly, GLuint vaoOverride, uint8_t detached) {
+void SkinRenderer::draw(const SkinnedModel& m, const float* model, const std::vector<float>& palette, float flash, bool bodyOnly, GLuint vaoOverride, uint8_t detached, SkinnedModel::View view) {
     glBindBuffer(GL_UNIFORM_BUFFER, ubo);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, 4 * std::min<size_t>(palette.size(), 16 * MAX_BONES), palette.data());
     glUniformMatrix4fv(uModel, 1, GL_FALSE, model);
@@ -667,6 +674,7 @@ void SkinRenderer::draw(const SkinnedModel& m, const float* model, const std::ve
     }
     glBindVertexArray(vaoOverride ? vaoOverride : m.vao);
     for (auto& g : bodyOnly ? m.bodyGroups : m.groups) {
+        if (!(g.views & view)) continue;
         if (g.part && !GorillaDamage::visible(g.part, detached)) continue;
         glBindTexture(GL_TEXTURE_2D, g.tex);
         bindMat(m, g.tex);

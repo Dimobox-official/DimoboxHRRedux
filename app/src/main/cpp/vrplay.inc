@@ -187,7 +187,7 @@ static bool vrRayPlane(const float* o, const float* d, const float* c, const flo
 }
 
 // ---------------- ввод ----------------
-static void vrReadHands(float dt) {
+static void vrReadHands(float dt, bool poseOnly=false) {
     for (int i = 0; i < 2; i++) {
         VrHW& H = gVr.h[i]; const VrHand& S = gVr.f.hand[i];
         H.ok = S.grip.ok;
@@ -200,7 +200,8 @@ static void vrReadHands(float dt) {
             if (H.prevOk && dt > 1e-4f)
                 for (int k = 0; k < 3; k++) H.vel[k] += ((H.p[k] - H.prev[k]) / dt - H.vel[k]) * std::min(1.f, dt * 25.f);
             memcpy(H.prev, H.p, 12); H.prevOk = true;
-        }
+        } else H.prevOk=false;
+        if(poseOnly)continue;
         H.trig = S.trigger; H.sq = S.squeeze; H.sx = S.sx; H.sy = S.sy;
         H.click = S.click; H.b1 = S.b1; H.b2 = S.b2; H.menu = S.menu; H.thumb = S.thumbTouch; H.idx = S.idxTouch;
         bool tOn = H.trigOn ? H.trig > 0.35f : H.trig > 0.6f, sOn = H.sqOn ? H.sq > 0.35f : H.sq > 0.6f;
@@ -342,6 +343,11 @@ static void vrTakeGun(App& a, int h, int gun) {
     LOGI("vr: %s рука взяла %s", h ? "правая" : "левая", gun ? "NRG" : "CLN");
 }
 
+#include "vr_sandbox.inc"
+static void vrSandboxDestroy(){
+    vrSb.post.destroy();
+    vrSb=VrSandboxState{};
+}
 // ход, повороты, телепорт, руки, оружие; false — кадр закончен (смерть, падение)
 static bool vrGameUpdate(App& a, float dt) {
     VrState& v = gVr; VrFrame& f = v.f; Game& g = a.game;
@@ -350,6 +356,12 @@ static bool vrGameUpdate(App& a, float dt) {
         v.yaw = 0; float hf[3]; vrDir(f.head, 0, 0, -1, hf);
         v.yaw = a.yaw - atan2f(hf[1], hf[0]); v.gameYaw = v.yaw;
         v.gameInit = true; v.levelPtr = a.level.get();
+        if(a.sb.active){
+            vrSb.panel=vrSb.chasing=vrSb.gripOK=false;
+            v.quick=v.tele=v.wheel=v.noclip=false;
+            v.trigLock=true;
+            a.sb.message(a,"Y  /  Меню песочницы     X  /  Действие");
+        }
         v.hold[0] = 0; v.hold[1] = 1; v.support = v.swordSup = -1; g.gunAway = false;
         v.held[0] = v.held[1] = v.pullArm[0] = v.pullArm[1] = v.flying = -1;
         float hl[3]; vrLocal(f.head.p, hl);
@@ -396,8 +408,19 @@ static bool vrGameUpdate(App& a, float dt) {
     v.headF[0] = cosf(hyaw); v.headF[1] = sinf(hyaw); v.headF[2] = 0;
     v.headR[0] = sinf(hyaw); v.headR[1] = -cosf(hyaw); v.headR[2] = 0;
     a.yaw = hyaw; a.pitch = asinf(std::max(-1.f, std::min(1.f, hf[2])));
+    if(a.sb.active&&L.b1P&&(a.sb.held>=0||a.sb.ride>=0||a.useEnt<0)){
+        vrSandboxInteract(a);L.b1P=false;
+    }
+    const bool driving=a.sb.active&&a.sb.ride>=0;
+    const bool movingProp=a.sb.active&&a.sb.held>=0;
+    if(driving){v.noclip=false;v.tele=false;a.dashT=0;}
+    if(movingProp){
+        v.tele=false;
+        a.sb.distance=std::clamp(a.sb.distance+(fabsf(R.sy)>.14f?R.sy:0.f)*dt*8.f,2.4f,24.f);
+        a.sb.turn=(fabsf(R.sx)>.14f?R.sx:0.f)*-2.7f;
+    }else if(a.sb.active)a.sb.turn=0;
     // 1) шаг головой по комнате
-    {
+    if(!driving){
         float wx = v.origin[0] + v.headL[0] - a.player.pos[0], wy = v.origin[1] + v.headL[1] - a.player.pos[1];
         float d = sqrtf(wx * wx + wy * wy);
         if (d > 1e-4f && d < 1.f && a.level && a.level->ready()) {
@@ -418,21 +441,21 @@ static bool vrGameUpdate(App& a, float dt) {
         wish[0] = (bf[0] * sy + br[0] * sx) * k; wish[1] = (bf[1] * sy + br[1] * sx) * k;
     }
     // L3 — ноклип вкл/выкл; бег — стик до упора вперёд
-    if (L.clickP) {
+    if (L.clickP&&!driving) {
         v.noclip = !v.noclip; if (v.noclip) stuckLog(a, nullptr, "ноклип VR"); a.player.vel[0] = a.player.vel[1] = a.player.vel[2] = 0;
         vrHaptic(0, 0.5f, v.noclip ? 0.08f : 0.03f);
         LOGI("vr: ноклип %s", v.noclip ? "вкл" : "выкл");
     }
-    v.sprint = sl > 0.92f && sy > 0.8f;
-    v.wheel = R.click && (v.hold[0] == 1 || v.hold[1] == 1);   // R3 держать — колесо режимов (оружие в любой руке)
-    if (!v.wheel) {
+    v.sprint = !driving && sl > 0.92f && sy > 0.8f;
+    v.wheel = !driving && a.sb.item<0 && R.click && (v.hold[0] == 1 || v.hold[1] == 1);
+    if (!v.wheel&&!movingProp) {
         if (fabsf(R.sx) > 0.7f && fabsf(R.sx) > fabsf(R.sy)) {
             if (v.snap) { if (!v.turnLatch) { v.gameYaw -= (R.sx > 0 ? 1 : -1) * 30.f * VR_PI_K; v.turnLatch = true; v.fade = std::max(v.fade, 0.25f); } }
             else v.gameYaw -= R.sx * 2.2f * dt;
         } else if (fabsf(R.sx) < 0.35f) v.turnLatch = false;
         v.yaw = v.gameYaw;
         // телепорт: стик вперёд — дуга из правой руки, отпустить — переместиться
-        if (R.sy > 0.7f && fabsf(R.sx) < 0.6f && R.ok) {
+        if (!driving && R.sy > 0.7f && fabsf(R.sx) < 0.6f && R.ok) {
             v.tele = true; v.teleOk = false; v.arc.clear();
             float p[3], vel[3]; memcpy(p, R.ap, 12); for (int k = 0; k < 3; k++) vel[k] = R.aF[k] * 9.f;
             for (int s = 0; s < 60; s++) {
@@ -470,7 +493,7 @@ static bool vrGameUpdate(App& a, float dt) {
     } else v.tele = false;
     // 3) рывок (B), прыжок (A), использовать (X или курок свободной руки на кнопке)
     a.dashCd = std::max(0.f, a.dashCd - dt);
-    if (R.b2P && a.dashCd <= 0 && a.player.onGround) {
+    if (R.b2P && !driving && a.dashCd <= 0 && a.player.onGround) {
         float dl = sqrtf(wish[0] * wish[0] + wish[1] * wish[1]);
         if (dl > 0.2f) { a.dashDir[0] = wish[0] / dl; a.dashDir[1] = wish[1] / dl; } else { a.dashDir[0] = v.headF[0]; a.dashDir[1] = v.headF[1]; }
         a.dashT = 0.2f; a.dashCd = 0.75f; g.playDash();
@@ -481,13 +504,20 @@ static bool vrGameUpdate(App& a, float dt) {
         wish[0] = a.dashDir[0]; wish[1] = a.dashDir[1];
         v.vignette = std::max(v.vignette, 0.55f);   // комфорт: края темнеют на рывке
     }
-    if (R.b1P) a.jumpReq = true;
+    if (R.b1P&&!driving) a.jumpReq = true;
     a.sprint = v.sprint && a.stamina > 0.05f && a.dashT <= 0;
     if (a.sprint) { a.stamina = std::max(0.f, a.stamina - dt); a.staminaCd = 0.2f; }
     else if ((a.staminaCd -= dt) <= 0) a.stamina = std::min(3.f, a.stamina + 0.5f * dt);
     a.player.speedMul = a.sprint ? 1.25f : 1.f;
     if (sl > 0.15f && v.smooth) v.vignette = std::max(v.vignette, a.sprint ? 0.3f : 0.12f);
     bool wasAir = !a.player.onGround; float vz0 = a.player.vel[2];
+    if(driving){
+        g.vr=true;
+        const float before=a.sb.rideYaw;
+        a.sb.drive(a,wish,fabsf(sx)>.13f?sx:0.f,fabsf(sy)>.13f?-sy:0.f,dt);
+        v.gameYaw+=a.sb.rideYaw-before;v.yaw=v.gameYaw;
+        v.vignette=std::max(v.vignette,std::min(.34f,.02f*fabsf(a.sb.speed)));
+    }
     if (v.noclip) {   // полёт: вверх-вниз — наклоном левого контроллера; бег (стик до упора) — быстрее
         float sp = (v.sprint ? 16.f : 6.f) * dt;
         float fz = L.ok ? L.aF[2] : v.headF[2];
@@ -506,9 +536,16 @@ static bool vrGameUpdate(App& a, float dt) {
     }
     if (!v.noclip && a.player.pos[2] < a.level->bmin[2] - 50.f) { beginLoad(a, false); return false; }
     // 4) комната — за героем: голова стоит над капсулой
+    if(a.sb.active){
+        vrLocal(f.head.p,v.headL);vrDir(f.head,0,0,-1,hf);
+        a.yaw=atan2f(hf[1],hf[0]);
+        v.headF[0]=cosf(a.yaw);v.headF[1]=sinf(a.yaw);
+        v.headR[0]=v.headF[1];v.headR[1]=-v.headF[0];
+    }
     v.origin[0] = a.player.pos[0] - v.headL[0]; v.origin[1] = a.player.pos[1] - v.headL[1]; v.origin[2] = a.player.pos[2];
     vrPos(f.head.p, v.headW);
-    vrReadHands(dt);   // позы рук — уже в новом положении комнаты
+    // Sandbox input edges were already sampled before movement.
+    vrReadHands(a.sb.active?0.f:dt,a.sb.active);
     memcpy(a.cam, v.headW, 12);
 
     // 5) руки: кобуры, хват, предметы
@@ -554,7 +591,7 @@ static bool vrGameUpdate(App& a, float dt) {
     for (int i = 0; i < 2; i++) {
         VrHW& H = v.h[i]; if (!H.ok) continue;
         int o = 1 - i;
-        if (H.sqP) {
+        if (H.sqP&&!driving) {
             bool nearR = vdist(H.p, hipR) < 0.24f, nearL = vdist(H.p, hipL) < 0.24f, nearS = vdist(H.p, sh) < 0.26f;
             if (v.hold[i] == 0) {
                 if (gh == o && v.h[o].ok) {   // вторая рука на оружие: цевьё или приклад
@@ -605,6 +642,7 @@ static bool vrGameUpdate(App& a, float dt) {
     gh = v.hold[0] == 1 ? 0 : v.hold[1] == 1 ? 1 : -1;
     kh = v.hold[0] == 2 ? 0 : v.hold[1] == 2 ? 1 : -1;
     if (gh < 0) g.gunAway = true;
+    if(a.sb.active&&a.sb.item>=0&&gh<0&&!driving)a.sb.choose(a,-1);
     if (v.support >= 0 && (gh < 0 || v.support == gh || v.hold[v.support] != 0)) v.support = -1;
     if (v.swordSup >= 0 && (kh < 0 || v.swordSup == kh || v.hold[v.swordSup] != 0)) v.swordSup = -1;
 
@@ -709,7 +747,8 @@ static bool vrGameUpdate(App& a, float dt) {
         // удар оружием: мало урона, мелочь разбивается с одного удара
         v.gunMeleeCd -= dt;
         float front[3]; vrGunPoint(M, kGunMuz[gun], front);
-        if (v.gunPrevOk && v.gunMeleeCd <= 0) {
+        if (v.gunPrevOk && v.gunMeleeCd <= 0 && !driving &&
+            !(a.sb.active&&(a.sb.item==Sandbox::Phys||a.sb.item==Sandbox::Tool))) {
             float sp = vdist(front, v.gunPrevFront) / std::max(1e-3f, dt);
             if (sp > 3.2f) {
                 float dir[3] = {front[0] - v.gunPrevFront[0], front[1] - v.gunPrevFront[1], front[2] - v.gunPrevFront[2]}; vnorm(dir);
@@ -743,7 +782,7 @@ static bool vrGameUpdate(App& a, float dt) {
     }
 
     // 7) катана: клинок из кулака; вторая рука на рукояти; вязнет во враге; удары по врагам и предметам
-    g.vrSwordShow = kh >= 0 && g.swordOk;
+    g.vrSwordShow = kh >= 0 && g.swordOk && !g.avatarExternalItem && !driving;
     if (g.vrSwordShow) {
         VrHW& H = v.h[kh];
         float Y[3] = {-H.Z[0], -H.Z[1], -H.Z[2]}, Z[3] = {H.Y[0], H.Y[1], H.Y[2]}, X[3];
@@ -796,7 +835,7 @@ static bool vrGameUpdate(App& a, float dt) {
     // 8) кулак свободной руки: слабый удар по предметам и врагам
     for (int i = 0; i < 2; i++) {
         VrHW& H = v.h[i]; v.fistCd[i] -= dt;
-        if (!H.ok || v.hold[i] != 0 || v.held[i] >= 0 || v.support == i || v.swordSup == i) continue;
+        if (!H.ok || v.hold[i] != 0 || v.held[i] >= 0 || v.support == i || v.swordSup == i || driving) continue;
         if (H.sq < 0.7f || H.trig < 0.5f || v.fistCd[i] > 0) continue;
         float sp = vlen(H.vel);
         if (sp < 2.4f) continue;
@@ -853,6 +892,7 @@ static bool vrGameUpdate(App& a, float dt) {
     a.useEnt = -1;
     if (a.gameOk) {
         a.world.update(dt, a.player.pos);
+        Checkpoint::tick(a);
         a.useEnt = a.world.usable(v.headW, hf);
         for (int i = 0; i < 2 && a.useEnt < 0; i++) if (v.h[i].ok && v.hold[i] == 0) a.useEnt = a.world.usable(v.h[i].ap, v.h[i].aF);
         if (a.useEnt >= 0 && (L.b1P || ((v.hold[0] == 0 && L.trigP) || (v.hold[1] == 0 && R.trigP)))) { a.world.use(a.useEnt); vrHaptic(L.b1P ? 0 : (v.hold[0] == 0 && L.trigP ? 0 : 1), 0.3f, 0.04f); }
@@ -863,10 +903,40 @@ static bool vrGameUpdate(App& a, float dt) {
         if (a.menu.flags.vibro) { float am = std::min(1.f, g.vibAmp / 255.f); vrHaptic(0, am, g.vibMs / 1000.f); vrHaptic(1, am, g.vibMs / 1000.f); }
         g.vibMs = g.vibAmp = 0;
     }
+    if(a.sb.active){
+        auto& sb=a.sb;
+        vrSb.gripOK=gh>=0&&v.h[gh].ok&&!driving;
+        if(vrSb.gripOK){
+            memcpy(vrSb.grip,g.vrGun,64);
+            memcpy(vrSb.grip+12,v.h[gh].p,12);
+        }
+        bool tool=sb.item==Sandbox::Phys||sb.item==Sandbox::Tool;
+        const float* origin=vrSb.gripOK?vrSb.grip+12:v.headW;
+        const float* ray=vrSb.gripOK?vrSb.grip+4:hf;
+        fire=fire&&vrSb.gripOK;
+        const int before=sb.held;
+        sb.tick(a,origin,ray,fire,dt);
+        if(before!=sb.held&&gh>=0)vrHaptic(gh,.32f,.03f);
+        if(tool&&vrSb.gripOK){
+            float t=38.f;
+            if(!a.level->col.raycast(origin,ray,38.f,t))t=38.f;
+            vmad(origin,ray,t,g.vrReticleP);
+            g.vrRetSize=std::max(.012f,t*.009f);
+            g.vrAimEnemy=false;
+        }
+        if(sb.third||driving){
+            g.vrHudShow=g.vrSwordShow=false;
+            for(auto& h:g.vrHands)h.show=false;
+            for(int i=0;i<3;i++){g.vrHolsterShow[i]=false;g.vrHolsterHot[i]=0;}
+        }
+        if(driving||!vrSb.gripOK)g.vrReticle=-1;
+        fire=fire&&!sb.lockFire&&!tool&&!driving&&sb.item!=Sandbox::Bar;
+    }
     g.vrTick(dt);
-    if (g.update(a.A, *a.level, a.player, v.headW, hf, fire, dt)) {
-        LOGI("player died, restart");
-        beginLoad(a, false); v.gameInit = false;
+    // Keep the seated body facing the vehicle while the headset looks around.
+    const float seatDir[]={cosf(a.sb.rideYaw),sinf(a.sb.rideYaw),0};
+    if (g.update(a.A, *a.level, a.player, v.headW, driving?seatDir:hf, fire, dt)) {
+        showDefeat(a); v.gameInit = false;
         return false;
     }
     return true;
@@ -936,8 +1006,25 @@ static void vrGrade(App& a, int w, int h, GLuint dst) {
 static void vrGameRender(App& a, float dt) {
     VrState& v = gVr; VrFrame& f = v.f; Game& g = a.game;
     v.yaw = v.gameYaw;
+    const auto& quality=a.sb.active?a.sb.quality:a.menu.flags;
+    if(!a.sb.active&&vrSb.post.program)vrSb.post.destroy();
+    const bool sandboxFx=vrSb.post.prepare(a.sb,f.w,f.h);
+    vrSb.camera(a);
+    if(a.sb.active){
+        const float wet=(a.sb.rain&&g.rainExposed(*a.level,v.headW))?1.f:0.f;
+        if(!a.rainSampled){a.rainExposure=wet;a.rainSampled=true;}
+        else a.rainExposure+=std::clamp(wet-a.rainExposure,-2.f*dt,2.f*dt);
+        auto& level=*a.level;
+        level.matTime=fmodf(a.time,600.f);level.details=quality.detail;
+        level.envMaps=a.sb.reflect;
+        level.wetness=a.sb.reflect?std::max(.44f,quality.wetness)*a.rainExposure:0.f;
+        level.ripple=quality.ripple;level.reflectGain=a.sb.reflect?quality.reflectGain:0.f;
+        level.lowCostWet=quality.lowCostWet;level.sunShadows=quality.shadowMode!=0;
+        level.shadowMode=quality.shadowMode;
+        level.updateSunShadow(v.headW);
+    }
     static int gradeEnv = -1; if (gradeEnv < 0) { const char* e = getenv("HR_VRGRADE"); gradeEnv = e && *e == '0' ? 0 : 1; }
-    const bool vrGradeOn = gradeEnv != 0;   // HR_VRGRADE=0 — тон только в шейдере уровня (как в beta27)
+    const bool vrGradeOn = gradeEnv != 0 && !a.sb.active;
     a.level->postGrade = vrGradeOn;         // флаг ставит и кадр на мониторе (шлем снят) — в VR задаём сами
     // свет выстрела у дула, динамические огни
     {
@@ -947,14 +1034,14 @@ static void vrGameRender(App& a, float dt) {
         if (g.weapon() == 1) { fc[0] = 0.4f * m; fc[1] = 0.85f * m; fc[2] = 1.4f * m; }
         a.level->setFlash(fp, fc, m > 0.01f ? 3.5f : 0.f);
         float LP[3][3], LC[3][3], LR[3];
-        int nl = a.menu.flags.dlights ? g.collectLights(v.headW, LP, LC, LR, 3) : 0;
+        int nl = quality.dlights ? g.collectLights(v.headW, LP, LC, LR, 3) : 0;
         float z3[3] = {0, 0, 0};
         for (int i = 0; i < 3; i++) a.level->setDyn(1 + i, i < nl ? LP[i] : z3, i < nl ? LC[i] : z3, i < nl ? LR[i] : 0.f);
         g.setLightLevel(a.level.get());
-        a.level->normalMaps = a.menu.flags.nmaps;
-        static const float DD[3] = {0.65f, 1.f, 1.5f}; a.level->drawDist = DD[a.menu.flags.dist];
-        g.fxHigh = a.menu.flags.fx != 0;
-        g.setNormalMaps(a.menu.flags.nmaps);
+        a.level->normalMaps = quality.nmaps;
+        static const float DD[3] = {0.65f, 1.f, 1.5f}; a.level->drawDist = DD[quality.dist];
+        g.fxHigh = quality.fx != 0;
+        g.setNormalMaps(quality.nmaps);
     }
     static std::vector<Screens::Item> items;
     static std::vector<Screens::Holo> holograms;
@@ -967,24 +1054,35 @@ static void vrGameRender(App& a, float dt) {
     v.fade = std::max(0.f, v.fade - dt * 4.f);
     int drawn = 0, tris = 0;
     for (int e = 0; e < 2; e++) {
+        float tracking[3];memcpy(tracking,v.origin,12);
+        for(int k=0;k<3;++k)v.origin[k]+=vrSb.offset[k];
         VrEye E; vrEyeSetup(f.eye[e], f.fov[e], E);
-        glBindFramebuffer(GL_FRAMEBUFFER, vrEyeFbo(e)); glViewport(0, 0, f.w, f.h);
+        memcpy(v.origin,tracking,12);
+        glBindFramebuffer(GL_FRAMEBUFFER, sandboxFx?vrSb.post.fbo:vrEyeFbo(e)); glViewport(0, 0, f.w, f.h);
         glClearColor(a.level->fogColor[0], a.level->fogColor[1], a.level->fogColor[2], 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glEnable(GL_DEPTH_TEST);
+        a.sb.drawSky(E.VP,E.pos,a.time);
         a.level->draw(E.VP, E.pos, E.pl, drawn, tris);
-        if (a.menu.flags.flares) a.level->drawFlares(E.VP, E.pos, E.R, E.U);
+        if (quality.flares) a.level->drawFlares(E.VP, E.pos, E.R, E.U);
         if (a.screens.ok()) {
             a.screens.draw(E.VP, E.pos, items, a.time);
             a.screens.drawHolo(E.VP, E.pos, holograms, a.time);
         }
         g.draw(a.A, E.VP, E.pos, a.level->fogColor, a.level->fogD(), a.level->fogM(), E.pl);
+        if(a.sb.active){
+            const float* grip=a.sb.third?g.avatarHand:vrSb.gripOK?vrSb.grip:nullptr;
+            a.sb.render(a,E.VP,E.pos,E.F,grip);
+        }
         g.drawWorldFx(E.VP, E.pos, E.R, E.U);
         memcpy(g.vrVPrel, E.VPrel, 64); memcpy(g.vrEyeP, E.pos, 12);
         g.gunFov = a.menu.flags.gunFov;
         g.drawWeapon(a.A, 1.f, E.pos, E.F, a.level->fogColor);
         g.vrDraw(a.level->fogColor);
+        if(sandboxFx)vrSb.post.resolve(a.sb,vrEyeFbo(e));
         if (vrGradeOn) vrGrade(a, f.w, f.h, vrEyeFbo(e));
+        if(a.checkpointNotice>a.time)
+            a.deathArt.save(a.A,f.w,f.h,2.5f-(a.checkpointNotice-a.time));
         if (g.panelsOk && g.vrHudShow) { glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); a.hud.drawPanels(g.panelBars, g.panelStats, hs, a.time); glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST); }
         // подсказки и указки
         for (int i = 0; i < 2; i++) if (v.hiObj[i] >= 0) {
@@ -1045,6 +1143,23 @@ static void vrGameRender(App& a, float dt) {
         if (g.hurt > 0) vrVignette(0.25f, 0.6f, 0.02f, 0.01f, std::min(0.75f, g.hurt * 0.6f));
         if (v.vignette > 0.01f) vrVignette(0.55f - 0.25f * v.vignette, 0, 0, 0, std::min(1.f, v.vignette * 1.2f));
         if (v.fade > 0.01f) vrVignette(-1.f, 0, 0, 0, v.fade);
+        if(a.sb.active){
+            VrEye ui;vrEyeSetup(f.eye[e],f.fov[e],ui);
+            if(a.sb.open&&vrSb.panel)vrSb.drawPanel(ui);
+            else if(!v.quick){
+                auto& sb=a.sb;
+                std::string label;
+                if(a.time<sb.noticeTo)label=sb.notice;
+                else if(sb.ride>=0)label=std::to_string(int(fabsf(sb.speed)*3.6f))+" км/ч     X  /  Выйти";
+                else if(sb.held>=0)label="X  /  Закрепить    Правый стик  /  Дальность и поворот";
+                if(!label.empty()){
+                    float center[3],right[3],up[3];
+                    vrPos(f.head.p,center);vrDir(f.head,1,0,0,right);vrDir(f.head,0,1,0,up);
+                    float forward[3];vrDir(f.head,0,0,-1,forward);vmad(center,forward,1.35f,center);
+                    vrText(a,ui,label,center,right,up,0,-.39f,.033f,.5f,.95f,1,1);
+                }
+            }
+        }
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     a.fpsT += dt; a.fpsN++;
@@ -1058,6 +1173,7 @@ static void vrGameRender(App& a, float dt) {
 
 // меню-машина в 3D: голова сидит на камере машины, выбор — лучом контроллера и курком
 static void vrMenuFrame(App& a) {
+    if(!a.sb.active&&vrSb.post.program)vrSb.post.destroy();
     VrState& v = gVr; VrFrame& f = v.f;
     const float* cp = a.menu.viewPos(); const float* cf = a.menu.viewFwd();
     if (!v.menuInit) {

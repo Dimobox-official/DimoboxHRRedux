@@ -30,6 +30,7 @@ struct Ent {
     bool isCable() const { return ext == "cable" || chain.rfind("cable|",0)==0; }
     bool fieldTrigger() const { return chain.find("barrier_trigger") != std::string::npos; }
     bool fieldRay() const { return !bpts.empty() && btex.find("barrier") != std::string::npos; }
+    bool fieldChildren = false; // ActivateChildrenDependent of scripted field banks
     int lostPowerFrom = -1;
     std::map<std::string, std::vector<EntAct>> ev;
     // animpath
@@ -85,6 +86,7 @@ struct Ent {
 };
 
 class World {
+    friend struct Checkpoint;
 public:
     void clear();
     int add(const Ent& e);
@@ -123,9 +125,17 @@ public:
         bool open=false, enabled=false;
     };
     std::vector<Door> doors;
+    struct Press {
+        int owner, path, other, trigger, gap;
+        bool live = false, closed = false, checkedProps = false;
+        float inverse[16] = {};
+        bool contains(const Ent& volume, const float* feet) const;
+    };
+    std::vector<Press> presses;
     Level* lvl = nullptr;
     // действия над физ. предметом (Game): Pin / SetImmortal / ApplyDamage / DestroySelf
     std::function<void(int phys, const std::string& func, float arg)> physCall;
+    std::function<void(int)> checkpointCall;
     std::function<void(const std::string& snd, const float* pos)> sound;
     // spawnpoint включён: Game создаёт врагов (возвращает сколько создано)
     std::function<int(int ent)> spawnCall;

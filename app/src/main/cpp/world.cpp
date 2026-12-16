@@ -52,6 +52,8 @@ static void slerp(const float* a, const float* b, float t, float* r) {
 }
 
 void World::clear() {
+    presses.clear();
+    checkpointCall = {};
     doors.clear();
     ents.clear(); byName.clear(); pending.clear(); liftFloors.clear(); time = 0; unknownFuncs = 0; levelDone = false; levelNext.clear();
     lookHints.clear(); currentHint = currentLook = -1; checkLookAt = lookSince = 0;
@@ -155,6 +157,13 @@ void World::fire(int e, const std::string& ev) {
         if (t < 0) { if (unknownFuncs++ < 30 || traceScripts()) LOGI("world: %s.%s — нет объекта '%s' (%s)", ents[e].name.c_str(), ev.c_str(), a.obj.c_str(), a.func.c_str()); continue; }
         if (traceScripts()) LOGI("event link #%d -> #%d %s delay=%.3f %s", e, t, a.obj.c_str(), a.delay, a.func.empty() ? "Activate()" : a.func.c_str());
         const Ent& dst = ents[t];
+        // The original OnLeave holds the beams for 0.4 s. A queued
+        // Deactivate() must not kill them again after a rapid re-entry.
+        if (ev=="OnLeave" && a.delay>0.f && ents[e].fieldTrigger() && dst.parent==e &&
+            dst.fieldRay() && a.func=="Deactivate()") {
+            if (dst.active) ents[t].offAt = time + a.delay;
+            continue;
+        }
         const bool circuit = ev=="OnBreak" && ents[e].kind==Ent::Phys &&
              a.func.rfind("Deactivate(",0)==0 && (dst.isCable() || dst.kind==Ent::Barrier ||
              dst.fieldTrigger() || dst.fieldRay() || dst.kind==Ent::Blocker);
@@ -200,6 +209,8 @@ void World::call(int e, const std::string& fn) {
     else if (f.rfind("Deactivate(", 0) == 0) setActive(e, false);
     else if (f.rfind("DestroySelf(", 0) == 0) destroy(e);
     else if (f.rfind("SetVisible(", 0) == 0) setVisible(e, argBool(f));
+    else if (f.rfind("PlayAnimation(", 0)==0 && E.ext=="junkyard_wagon" && lvl)
+        lvl->playWagon(E.inst,f);
     else if (f.rfind("Pin(", 0) == 0) { if (E.phys >= 0 && physCall) physCall(E.phys, "Pin", argBool(f) ? 1.f : 0.f); }
     else if (f.rfind("SetImmortal(", 0) == 0) { if (E.phys >= 0 && physCall) physCall(E.phys, "SetImmortal", argBool(f) ? 1.f : 0.f); }
     else if (f.rfind("ApplyDamage(", 0) == 0) {
@@ -264,10 +275,35 @@ void World::call(int e, const std::string& fn) {
     } else if (unknownFuncs++ < 40 || traceScripts()) LOGI("world: %s — функция '%s' не поддержана", E.name.c_str(), f.c_str());
 }
 
+#include "spawn_groups.inc"
+
 void World::setActive(int e, bool on) {
     Ent& E = ents[e];
     if (E.destroyed) return;
     if (on && E.lostPowerFrom>=0) return;
+    if (on && checkpointCall && (E.ext=="script_save_game" || E.chain.find("script_save_game|")!=std::string::npos)) {
+        checkpointCall(e);
+        return;
+    }
+    if (E.ext=="script_barrier_fx" && E.parent>=0 && ents[E.parent].fieldTrigger()) {
+        // Squirrel constructs the sibling names in a loop. A static script
+        // parser cannot recover those calls. Never address a neighbouring bank
+        // with the same child names (notably the multiple Atlas triggers).
+        const Ent& bank=ents[E.parent];
+        if (on && (!bank.active || bank.destroyed || bank.lostPowerFrom>=0)) return;
+        E.active=on;
+        int rays=0;
+        for (int id:bank.kids) {
+            Ent& ray=ents[id];
+            if (!ray.fieldRay() || ray.destroyed) continue;
+            if (on) setActive(id,true);
+            else if (ray.active && ray.offAt<0.f) ray.offAt=time+.4f;
+            ++rays;
+        }
+        if (traceScripts()) LOGI("power: %s %s rays=%d t=%.3f", bank.name.c_str(),on?"enter":"leave",rays,time);
+        return;
+    }
+    if (E.fieldRay()) E.offAt=-1.f;
     if (E.name == "controller" && E.parent >= 0 && ents[E.parent].chain.find("|door|") != std::string::npos) {
         // Запрос кнопки хранится пять секунд. Повторный вызов продлевает
         // его, независимый запрос триггера действует, пока игрок внутри.
@@ -317,15 +353,24 @@ void World::setActive(int e, bool on) {
     bool was = E.active;
     E.active = on;
     if (E.liftButton) E.buttonDisabled = !on;
+    else if (E.kind==Ent::Button && E.chain.find("button_panel")!=std::string::npos) {
+        // An explicitly reactivated panel is reusable (e.g. low3b after
+        // po_barierze_000). It must also switch back from the "used" screen.
+        if (on) { E.used=false; E.unusable=false; }
+        if (was!=on) fire(e,on?"OnButtonEnable":"OnButtonDisable");
+    }
     if (lvl && E.isCable()) lvl->setPowered(E.inst,on);
-    if (E.fieldTrigger() && !on) {
-        // A disabled trigger won't send OnLeave. Clear its live ray colliders explicitly.
+    if (E.fieldTrigger() && (!on || E.fieldChildren)) {
+        // Power cut overrides the visual hold. Arming a proximity trigger
+        // while the player stands inside must detect a fresh entry.
+        if (!on) E.inside=false;
         for (int child : E.kids) {
             Ent& c=ents[child];
+            if (!on && c.ext=="script_barrier_fx") c.active=false;
             if (!c.fieldRay() && c.chain.find("flare_barrier")==std::string::npos) continue;
             if (E.lostPowerFrom>=0) c.lostPowerFrom=E.lostPowerFrom;
-            if (c.active) setActive(child,false);
-            if (lvl && c.box>=0) lvl->col.enableBox(c.box,false);
+            if (c.active!=on || c.offAt>=0) setActive(child,on);
+            if (!on && lvl && c.box>=0) lvl->col.enableBox(c.box,false);
         }
     }
     if (on && E.extra == "level_completed" && !levelDone) {
@@ -353,7 +398,9 @@ void World::setActive(int e, bool on) {
         return;
     }
     if (E.kind == Ent::Counter) {
-        if (on) {
+        if (on && E.ext=="spawnpointgroup") {
+            if (updateSpawnGroup(*this,E)) fire(e,"OnCounterHit");
+        } else if (on) {
             E.counter++;
             if (E.counter == E.need) { fire(e, "OnCounterHit"); if (E.resetOnEnd) E.counter = 0; }
         }
@@ -492,8 +539,24 @@ void World::animStep(Ent& a, float dt, bool initializing) {
     }
 }
 
+bool World::Press::contains(const Ent& volume, const float* feet) const {
+    float p[3];
+    for (int k=0;k<3;++k)
+        p[k]=inverse[k]*feet[0]+inverse[k+4]*feet[1]+inverse[k+8]*(feet[2]+.5f)+inverse[k+12];
+    if (p[2]<0 || p[2]>volume.height) return false;
+    bool inside=false;
+    const size_t n=volume.poly.size()/2;
+    for (size_t i=0,j=n-1;i<n;j=i++) {
+        const float* a=&volume.poly[i*2], *b=&volume.poly[j*2];
+        if ((a[1]>p[1])!=(b[1]>p[1]) &&
+            p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0]) inside=!inside;
+    }
+    return inside;
+}
+
 void World::build(Level& L) {
     lvl = &L;
+    presses.clear();
     int boxes = 0, anims = 0;
     for (size_t i = 0; i < ents.size(); i++) {
         Ent& E = ents[i];
@@ -585,6 +648,31 @@ void World::build(Level& L) {
              c[0], c[1], c[2], be[0], be[1], be[2], za[0], za[1], za[2], E.tmax[0] - E.tmin[0], E.tmax[1] - E.tmin[1], E.tmax[2] - E.tmin[2]);
     }
 #endif
+    for (int i=0;i<int(ents.size());++i) if (ents[i].ext=="press_01_a_working") {
+        const int first=childByName(ents,i,"animpath_000"), other=childByName(ents,i,"a_animpath_000");
+        const int id=childByName(ents,i,"trigger_killer_instant_000");
+        if (first<0 || other<0 || id<0 || ents[first].T.size()<5 || ents[other].T.size()<5) continue;
+        const Ent& volume=ents[id];
+        if (volume.poly.size()<6 || volume.height<=0) continue;
+        // All ten paths in this template store complete local transforms.
+        // A second multiplication by the original jaw flips the opposite half
+        // and displaces both jaws by their initial offsets.
+        for (int child:ents[i].kids) if (ents[child].kind==Ent::Animpath)
+            ents[child].usePos=true;
+        // The small central clearance between the closed meshes is impassable
+        // only during the hold. Leave the sides of the machine walkable.
+        float lo[3]={volume.poly[0],volume.poly[1],0},hi[3]={lo[0],lo[1],volume.height};
+        for (size_t k=2;k<volume.poly.size();++k) {
+            lo[k%2]=std::min(lo[k%2],volume.poly[k]);
+            hi[k%2]=std::max(hi[k%2],volume.poly[k]);
+        }
+        float mid=(lo[0]+hi[0])*.5f;
+        lo[0]=mid-.45f; hi[0]=mid+.45f;
+        const int gap=L.col.addBox(volume.m,lo,hi);
+        L.col.enableBox(gap,false);
+        presses.push_back({i,first,other,id,gap});
+        invAffine(volume.m,presses.back().inverse);
+    }
     for (size_t i = 0; i < ents.size(); i++) {
         Ent& E = ents[i];
         if (E.kind != Ent::Animpath) continue;
@@ -637,6 +725,7 @@ void World::build(Level& L) {
 
 void World::update(float dt, float* pl, const float* eye, const float* fwd, float* yaw) {
     time += dt;
+    if (lvl && lvl->hasWagons()) lvl->stepWagons(dt);
     // опора под ногами — коробка (кабина лифта, платформа): после движения путей сдвигаем игрока вместе с ней
     int carry = -1; float c0[3] = {0, 0, 0};
     if (pl && lvl) { carry = lvl->col.boxUnder(pl[0], pl[1], pl[2] + 0.4f, pl[2] - 0.35f); if (carry >= 0) lvl->col.boxCenter(carry, c0); }
@@ -649,6 +738,27 @@ void World::update(float dt, float* pl, const float* eye, const float* fwd, floa
     for (auto& E : ents) {
         if (E.kind == Ent::Animpath && E.t >= 0 && !E.destroyed) animStep(E, dt);
         if (E.useCd > 0) E.useCd -= dt;
+    }
+    for (auto& press:presses) {
+        const auto& owner=ents[press.owner];
+        const auto& path=ents[press.path];
+        const auto& other=ents[press.other];
+        const auto& trigger=ents[press.trigger];
+        const bool moving=owner.active && !owner.destroyed && !path.destroyed && !other.destroyed &&
+                          path.t>=0 && other.t>=0;
+        const bool closed=moving && path.t>=path.T[2] && path.t<=path.T[3];
+        if (closed!=press.closed) lvl->col.enableBox(press.gap,closed);
+        press.closed=closed;
+        press.live=moving && trigger.active && !trigger.destroyed;
+        if (!press.live) press.checkedProps=false;
+        // OnDeactivate destroys the driving paths, including mid-stroke.
+        // Return the moving collision and art together instead of sealing the lane.
+        if (!moving && (path.destroyed || other.destroyed)) {
+            for (int idx:{press.path,press.other}) {
+                for (int part:ents[idx].ctrlIds) place(part,ents[part].m0);
+                ents[idx].ctrlIds.clear();
+            }
+        }
     }
     for (size_t i = 0; i < ents.size(); i++)
         if (ents[i].offAt >= 0 && ents[i].offAt <= time) { ents[i].offAt = -1; setActive((int)i, false); }
@@ -753,6 +863,8 @@ void World::update(float dt, float* pl, const float* eye, const float* fwd, floa
         }
         if (in != E.inside) {
             E.inside = in;
+            if (E.fieldTrigger() && sound && E.ev.count("OnEnter"))
+                sound(in?"energy_barrier_start":"energy_barrier_stop",&E.m[12]);
             if (in) LOGI("world: триггер %s", E.name.c_str());
             if (in && !E.liftFrom.empty() && !E.liftTo.empty()) transferLift((int)i, pl, yaw);
             fire((int)i, in ? "OnEnter" : "OnLeave");
@@ -832,6 +944,7 @@ void World::transferLift(int trigger, float* player, float* yaw) {
 }
 
 void World::start() {
+    bindSpawnGroups(*this);
     size_t actions = 0, paths = 0, scripts = 0, exits = 0;
     for (const auto& E : ents) {
         for (const auto& ev : E.ev) actions += ev.second.size();

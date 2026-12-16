@@ -9,7 +9,7 @@ console.log(cwd)
 const x86=process.env.HR_TEST_X86==='1'
 const pack=x86?'DimoboxHRRedux_x86':'DimoboxHRRedux_PC'
 for(const name of x86 ? ['DimoboxHRRedux.exe','assets'] : ['DimoboxHRRedux.exe','openxr_loader.dll','assets'])
- cpSync('../release_beta39_1/'+pack+'/'+name,cwd+'/'+name,{recursive:true})
+ cpSync('../release_beta40/'+pack+'/'+name,cwd+'/'+name,{recursive:true})
 const maps=process.argv.slice(2)
 if(!maps.length) maps.push('mid1','level2','dlc1_junkyard','level11','dlc1_crusher','dlc1_boss_arena','low3','low3b','low4','mid3','dlc1_factory','dlc1_factory_inside','dlc0_hall_surv','dlc0_pad_surv','dlc1_boss_arena_surv','dlc1_factory_inside_surv')
 const results=[]
@@ -46,6 +46,30 @@ for(const [i,map] of maps.entries()){
    result.ok=result.ok&&s.includes('cln2=1 mech=1')
  }
  const ui=process.env.HR_TEST_UI
+ if(ui==='power'){
+   result.mechanisms=s.match(/^(?:press|wagon|circuit|switch) test:.+$/gm)||[]
+   result.ok&&=result.mechanisms.length>0&&result.mechanisms.every(line=>line.endsWith('faults=0'))
+   if(map==='dlc1_factory_inside')result.ok&&=s.includes('press test: closed=6 open=6 robot=1 player=1 god=1 faults=0')
+   if(map==='dlc1_junkyard')result.ok&&=s.includes('wagon test: lift')
+ }
+ if(ui==='sandbox'){
+   result.sandbox=s.match(/^sandbox test:.+$/m)?.[0]
+   result.ok&&=/grab=1 fixed=1 remove=1 vehicle=1 left=1 view=[01] rain=1 unlock=1/.test(result.sandbox)
+   if(process.env.HR_TEST_LOCAL_ASSETS==='1')result.ok&&=result.sandbox.includes('view=1')
+   result.spawn=s.match(/^sandbox spawn:.+$/m)?.[0]
+   result.ok&&=result.spawn==='sandbox spawn: robots=6 pickups=3 god=1 ammo=1 off=1'&&s.includes('sandbox target: rgba8=1')
+ }
+ if(ui==='checkpoint'){
+   result.checkpoint=s.match(/^test checkpoint:.+$/m)?.[0]
+   result.ok&&=/fired=1 restored=1 rejected=1/.test(result.checkpoint)
+ }
+ if(ui==='death')result.ok&&=s.includes('death test: restart=1 GL=0')
+ if(ui==='resume')result.ok&&=s.includes('resume menu: saved=1 picked=0')&&s.includes('checkpoint: resumed chapter=')&&s.includes('resume test: health=47.0 ok=1')
+ if(ui==='route'){
+   result.route=s.match(/^route: .+$/m)?.[0]
+   result.walk=s.match(/^route test: .+$/m)?.[0]
+   result.ok&&=/status=LINKED /.test(result.route)&&/status=MOVED .*replay=1/.test(result.walk)
+ }
  // At the outdoor factory spawn the steps are west, at the indoor spawn
  // gate 03 is west. Both original markers are close to a quarter turn.
  if(map==='dlc1_factory'||map==='dlc1_factory_inside'){

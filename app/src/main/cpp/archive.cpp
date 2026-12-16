@@ -93,6 +93,18 @@ int Archives::open(const std::string& dir) {
     return replaceWith(next);
 }
 
+bool Archives::mountExtra(const std::string& path) {
+    int flags=O_RDONLY;
+#ifdef _WIN32
+    flags|=O_BINARY;
+#endif
+    const int fd=::open(path.c_str(),flags);
+    if(fd<0) return false;
+    if(!indexArchive(fd,path)){::close(fd);return false;}
+    fds.push_back(fd);
+    return true;
+}
+
 bool Archives::indexArchive(int fd, const std::string& label) {
 #ifdef _WIN32
     const auto length = _filelengthi64(fd);

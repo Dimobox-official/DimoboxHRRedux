@@ -17,11 +17,11 @@
 #endif
 
 namespace {
-using Keys = std::array<int,10>;
+using Keys = std::array<int,12>;
 constexpr Keys layouts[] = {
-    {AKEYCODE_W,AKEYCODE_S,AKEYCODE_A,AKEYCODE_D,AKEYCODE_SPACE,AKEYCODE_SHIFT_LEFT,AKEYCODE_CTRL_LEFT,AKEYCODE_E,AKEYCODE_G,AKEYCODE_U},
-    {AKEYCODE_E,AKEYCODE_D,AKEYCODE_S,AKEYCODE_F,AKEYCODE_SPACE,AKEYCODE_SHIFT_LEFT,AKEYCODE_CTRL_LEFT,AKEYCODE_R,AKEYCODE_G,AKEYCODE_U},
-    {AKEYCODE_I,AKEYCODE_K,AKEYCODE_J,AKEYCODE_L,AKEYCODE_SPACE,AKEYCODE_SHIFT_LEFT,AKEYCODE_CTRL_LEFT,AKEYCODE_O,AKEYCODE_H,AKEYCODE_U}
+    {AKEYCODE_W,AKEYCODE_S,AKEYCODE_A,AKEYCODE_D,AKEYCODE_SPACE,AKEYCODE_SHIFT_LEFT,AKEYCODE_CTRL_LEFT,AKEYCODE_E,AKEYCODE_G,AKEYCODE_U,AKEYCODE_B,AKEYCODE_T},
+    {AKEYCODE_E,AKEYCODE_D,AKEYCODE_S,AKEYCODE_F,AKEYCODE_SPACE,AKEYCODE_SHIFT_LEFT,AKEYCODE_CTRL_LEFT,AKEYCODE_R,AKEYCODE_G,AKEYCODE_U,AKEYCODE_B,AKEYCODE_T},
+    {AKEYCODE_I,AKEYCODE_K,AKEYCODE_J,AKEYCODE_L,AKEYCODE_SPACE,AKEYCODE_SHIFT_LEFT,AKEYCODE_CTRL_LEFT,AKEYCODE_O,AKEYCODE_H,AKEYCODE_U,AKEYCODE_B,AKEYCODE_T}
 };
 int normalizedKey(int key) {
     if (key == AKEYCODE_SHIFT_RIGHT) return AKEYCODE_SHIFT_LEFT;
@@ -214,7 +214,7 @@ void Menu::saveCfg() {
                 flags.cameraBob, flags.cameraRoll, flags.cameraShake, flags.cameraSpeedFov);
         fprintf(f, "%d %d %d %d\n", flags.texUpscale, flags.vsync, flags.aniso, flags.fpsLimit);
         fprintf(f, "%d\n", flags.lowCostWet);
-        fprintf(f, "controls1 %.3f %.3f %d %d",controls.vertical,controls.deadZone,controls.sprint,(int)controls.invert);
+        fprintf(f, "controls2 %.3f %.3f %d %d",controls.vertical,controls.deadZone,controls.sprint,(int)controls.invert);
         for (int code : controls.keys) fprintf(f, " %d",code);
         fprintf(f, "\n");
         saveLook(f, flags.look);
@@ -280,11 +280,15 @@ bool Menu::init(const Archives& A, Mixer* mixer, Hud* h, const std::vector<std::
       // beta36 and older profiles end before this optional record.
       ControlSettings read;
       int inv = 0;
-      bool valid = fscanf(f," controls1 %f %f %d %d",&read.vertical,&read.deadZone,&read.sprint,&inv)==4 &&
+      int keyVersion=0;
+      bool valid = fscanf(f," controls%d %f %f %d %d",&keyVersion,&read.vertical,&read.deadZone,&read.sprint,&inv)==5 && (keyVersion==1||keyVersion==2) &&
           read.vertical>=.25f && read.vertical<=2.f && read.deadZone>=.05f && read.deadZone<=.4f &&
           read.sprint>=0 && read.sprint<=2 && (inv==0 || inv==1);
       for (auto it=read.keys.begin(); valid && it!=read.keys.end(); ++it) {
-          valid = fscanf(f,"%d",&*it)==1 && assignable(*it) && std::find(read.keys.begin(),it,*it)==it;
+          if(keyVersion==1&&it-read.keys.begin()>=10){
+              if(std::find(read.keys.begin(),it,*it)!=it)
+                  for(int code=AKEYCODE_A;code<=AKEYCODE_Z;code++)if(assignable(code)&&std::find(read.keys.begin(),it,code)==it){*it=code;break;}
+          }else valid = fscanf(f,"%d",&*it)==1 && assignable(*it) && std::find(read.keys.begin(),it,*it)==it;
       }
       if (valid) { read.invert = inv != 0; controls = read; }
       loadLook(f, flags.look);
@@ -564,6 +568,8 @@ void Menu::buildPages() {
     for (size_t i = 0; i < levels.size(); i++) {
         std::string id=hr::chapterId(levels[i]);
         std::string caption=str("levelname_"+id, str("RP_"+id,id.c_str()).c_str());
+        if(id=="gm_construct") caption=T("Песочница  /  gm_construct","Sandbox  /  gm_construct");
+        if(id=="dm_sandbox") caption=T("Песочница  /  Полигон","Sandbox  /  Proving ground");
         const size_t n=caption.find_first_not_of("IVX");
         if(n!=std::string::npos && n>0 && (caption[n]=='.' || caption[n]==' ')) {
             size_t first=caption.find_first_not_of(" .-",n);
@@ -707,12 +713,13 @@ void Menu::buildPages() {
         {T("Памятка","Quick guide"),85},
         {T("Сбросить управление","Reset controls"),89},{back,4}};
     pages.push_back(input);
-    const char* actions[10][2] = {{"Вперёд","Forward"},{"Назад","Backward"},{"Влево","Left"},{"Вправо","Right"},
-        {"Прыжок","Jump"},{"Бег","Sprint"},{"Рывок","Dash"},{"Использовать","Interact"},{"Фонарь","Flashlight"},{"Терминал","Terminal"}};
+    const char* actions[12][2] = {{"Вперёд","Forward"},{"Назад","Backward"},{"Влево","Left"},{"Вправо","Right"},
+        {"Прыжок","Jump"},{"Бег","Sprint"},{"Рывок","Dash"},{"Использовать","Interact"},{"Фонарь","Flashlight"},{"Терминал","Terminal"},
+        {"Спавн-меню","Spawn menu"},{"Сменить вид","Switch view"}};
     for (int group=0; group<2; ++group) {
         Page keys; keys.large=true; keys.title=group?T("Действия","Actions"):T("Движение","Movement");
-        for (int i=group*5; i<group*5+5; ++i) {
-            Item entry = CH(actions[i][en],90+i,binding==i?"...":controls.keyName(i));
+        for (int i=group*5; i<(group?12:5); ++i) {
+            Item entry = CH(actions[i][en],i>=10?240+i:90+i,binding==i?"...":controls.keyName(i));
             entry.kind = 4;
             keys.items.push_back(entry);
         }
@@ -840,6 +847,7 @@ void Menu::showPage(int p) {
 void Menu::activate(int id) {
     if (id < 0) return;
     if (binding >= 0) { captureKey(AKEYCODE_ESCAPE,true); return; }
+    if (id==250 || id==251) { binding=id-240; invalidKey=false; refresh(); return; }
     if (id>=90 && id<100) { binding=id-90; invalidKey=false; refresh(); return; }
     if (id == lookSwitch) {
         flags.look.enabled = !flags.look.enabled;

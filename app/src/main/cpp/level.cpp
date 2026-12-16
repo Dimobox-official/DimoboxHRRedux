@@ -490,6 +490,13 @@ int Level::material(const Archives& A, const std::string& dir, const std::string
             return true;
         };
         if (props.count("Emissive")) mt.emissive = props["Emissive"];
+        mt.cableStrip = lname == "kabel_em";
+        if (mt.cableStrip && mt.emissive.empty()) {
+            // Both maps are supplied in the .metabin. Its .mat only specifies
+            // alpha test and scrolling, so the emissive slot would stay empty.
+            mt.emissive = emissiveHint.empty() ? "kabel_alpha_em_e" : emissiveHint;
+            if (hint.empty() && !props.count("Diffuse")) mt.diffuse = "kabel_alpha_em_d";
+        }
         vec("fEmissiveMultiplier", mt.emisMul, 3);
         if (cp.find("USE_FRESNEL") != std::string::npos) {
             float c[4] = {0, 0, 0, 0}, pw[4] = {1, 1, 1, 1};
@@ -591,6 +598,8 @@ int Level::loadModel(const Archives& A, const std::string& rhmPath) {
     // после подсеток в .metabin лежат текстуры материалов: имя, "Diffuse", файл, ...
     std::vector<std::string> subNames; std::map<std::string, std::string> hints, emissionHints;
     std::set<uint32_t> shardSub;   // осколки разрушаемого объекта (узлы s_*)
+    std::map<uint32_t,int> wagonNodes;
+    const bool wagon = rhmPath.find("/junkyard_wagon/")!=std::string::npos;
     {
         size_t q = 0x28;
         for (uint32_t i = 0; i < n && q + 4 <= m.size(); i++) {
@@ -599,11 +608,16 @@ int Level::loadModel(const Archives& A, const std::string& rhmPath) {
             subNames.emplace_back((const char*)&m[q], l); q += l + 44;
         }
         std::vector<std::string> tok;
+        std::vector<size_t> nodeOffsets;
         while (q + 4 <= m.size()) {
             uint32_t l; memcpy(&l, &m[q], 4);
             bool ok = l > 0 && l < 256 && q + 4 + l <= m.size();
             for (uint32_t j = 0; ok && j < l; j++) ok = m[q + 4 + j] >= 32 && m[q + 4 + j] < 127;
-            if (ok) { tok.emplace_back((const char*)&m[q + 4], l); q += 4 + l; } else q++;
+            if (ok) {
+                tok.emplace_back((const char*)&m[q + 4], l);
+                q += 4 + l;
+                if (wagon) nodeOffsets.push_back(q);
+            } else q++;
         }
         // блок материала: пары ключ/значение ("Diffuse", файл, ...), в конце "Material", имя
         std::string diff, nrm, spc, emission;
@@ -616,7 +630,7 @@ int Level::loadModel(const Archives& A, const std::string& rhmPath) {
             else if (tok[i] == "Material") {
                 const std::string& mn = tok[i + 1];
                 if (!diff.empty() && !hints.count(mn)) hints[mn] = diff;
-                if (!emission.empty() && diff.empty()) emissionHints.emplace(mn, emission);
+                if (!emission.empty() && (diff.empty() || lower(mn)=="kabel_em")) emissionHints.emplace(mn, emission);
                 if (!nrm.empty() && !nHints.count(lower(mn))) nHints[lower(mn)] = nrm;
                 if (!spc.empty() && !sHints.count(lower(mn))) sHints[lower(mn)] = spc;
                 diff.clear(); nrm.clear(); spc.clear(); emission.clear(); i++;
@@ -626,7 +640,22 @@ int Level::loadModel(const Archives& A, const std::string& rhmPath) {
         // после блоков материалов — имена узлов подсеток по порядку. У разрушаемых (бочки, батареи, ящики)
         // целый объект — "d_<имя>", а осколки "s_*" показываются только после разрушения: без этого они
         // ложились поверх целого объекта чужой текстурой (burned_rust)
-        if (afterMat > 0 && tok.size() - afterMat == n) {
+        if (wagon && afterMat>0) {
+            // Each node owns a *range* of material sections. With 48 nodes
+            // and 52 sections, one name per section would include all debris.
+            const char* names[] = {"d_wagon_root","d_magnet_root","d_magnet_rope_01","d_magnet_rope_02"};
+            for (size_t j=afterMat; j<tok.size(); ++j) {
+                const size_t off=nodeOffsets[j]+24;
+                if (off+8>m.size()) continue;
+                uint32_t first,count;
+                memcpy(&first,m.data()+off,4); memcpy(&count,m.data()+off+4,4);
+                if (first>=n || count>n-first) continue;
+                for (uint32_t k=first;k<first+count;++k) {
+                    if (tok[j].rfind("s_",0)==0) shardSub.insert(k);
+                    for (int b=0;b<4;++b) if (tok[j]==names[b]) wagonNodes[k]=b;
+                }
+            }
+        } else if (afterMat > 0 && tok.size() - afterMat == n) {
             bool hasD = false;
             for (size_t i = afterMat; i < tok.size(); i++) if (tok[i].rfind("d_", 0) == 0) hasD = true;
             if (hasD) for (uint32_t i = 0; i < n; i++) if (tok[afterMat + i].rfind("s_", 0) == 0) shardSub.insert(i);
@@ -644,6 +673,7 @@ int Level::loadModel(const Archives& A, const std::string& rhmPath) {
         memcpy(&s.vStart, &m[o], 4); memcpy(&s.iStart, &m[o + 4], 4); memcpy(&s.triCount, &m[o + 8], 4); o += 20;
         if (s.iStart + 3ull * s.triCount > ic) continue;
         if (shardSub.count(i)) continue;
+        if (wagonNodes.count(i)) s.rigidNode=(int8_t)wagonNodes[i];
         s.mat = material(A, dir, name, hints.count(name) ? hints[name] : std::string(),
                          emissionHints.count(name) ? emissionHints[name] : std::string());
         subMat[i] = s.mat;
@@ -866,6 +896,61 @@ int Level::addPropInstance(const Archives& A, const std::string& meshPath, const
     inst.back().dyn = true;
     if (hidden) col.setGroupOn((int)inst.size() - 1, false);
     return (int)inst.size() - 1;
+}
+
+void Level::bindWagon(const Archives& A,int id,const std::string& base) {
+    std::vector<uint8_t> data;
+    std::vector<Skeleton> skeletons;
+    if (!A.read(base+"_skeleton.hkt",data) || !loadHkt(data,&skeletons,nullptr) || skeletons.empty()) return;
+    Wagon w;
+    w.id=id;
+    w.skeleton=std::move(skeletons[0]);
+    const char* names[]={"wagon_root","magnet_root","magnet_rope_01","magnet_rope_02"};
+    for (int b=0;b<4;b++) {
+        auto& bones=w.skeleton.names;
+        auto it=std::find(bones.begin(),bones.end(),names[b]);
+        if (it==bones.end()) return;
+        w.bones[b]=int(it-bones.begin());
+    }
+    const char* states[]={"up","down","idle"};
+    for (int i=0;i<3;i++) {
+        std::vector<Clip> clips;
+        if (!A.read(base.substr(0,base.rfind('/')+1)+"animations/"+states[i]+".hkt",data) ||
+            !loadHkt(data,nullptr,&clips) || clips.empty() || clips[0].duration<=0) return;
+        w.clips[i]=std::move(clips[0]);
+    }
+    // The Idle entry starts with the hoist. Keep the end of the lift
+    // suspended with the authored idle clip until the panel releases it.
+    inst[id].wagon=int(wagons.size());
+    wagons.push_back(std::move(w));
+    stepWagons(0);
+    LOGI("wagon: instance %d, %zu intact sections, lift %.2fs",id,models[inst[id].model].subs.size(),wagons.back().clips[0].duration);
+}
+
+void Level::playWagon(int id,const std::string& action) {
+    if (id<0 || id>=int(inst.size()) || inst[id].wagon<0) return;
+    auto& w=wagons[inst[id].wagon];
+    if (action.find("Down")!=std::string::npos) w.clip=1;
+    else if (action.find("Up")!=std::string::npos && w.clip==1) w.clip=0;
+    else return;
+    w.time=0;
+}
+
+void Level::stepWagons(float dt) {
+    for (auto& w:wagons) {
+        w.time+=dt;
+        if (w.clip==0 && w.time>=w.clips[0].duration) {
+            w.time-=w.clips[0].duration;
+            w.clip=2;
+        }
+        const Clip& clip=w.clips[w.clip];
+        if (w.clip==1 && w.time-dt>=clip.duration) continue;
+        clip.sample(w.time,w.clip==2,w.skeleton,w.pose);
+        skinPalette(w.skeleton,w.pose,w.bonesWorld,w.palette);
+        for (int k=0;k<4;k++)
+            mat4Mul(inst[w.id].m,w.palette.data()+16*w.bones[k],w.matrices[k]);
+        if (shadowMode==3) shadowDirty=true;
+    }
 }
 
 void Level::unmerge(int i) {
@@ -1319,6 +1404,15 @@ static bool sphereVisible(const float planes[6][4], const float* c, float r) {
     return true;
 }
 
+bool Level::hasCableStrip(int id) const {
+    if (id < 0 || id >= (int)inst.size() || inst[id].cable < 0 || inst[id].merged) return false;
+    for (const auto& sub : models[inst[id].model].subs) {
+        const auto& mt = mats[sub.mat];
+        if (mt.cableStrip && !mt.skip && mt.etex && mt.tex) return true;
+    }
+    return false;
+}
+
 void Level::bindMat(const Material& mt) {
     glBindTexture(GL_TEXTURE_2D, mt.tex);
     const bool useMask = mt.ntex && !mt.spec.empty() && mt.envTex && envMaps;
@@ -1456,6 +1550,10 @@ void Level::draw(const float* viewProj, const float* camPos, const float planes[
                 const SubMesh& s = md.subs[si];
                 const Material& mt = mats[s.mat];
                 if (mt.skip || (int)mt.blend != pass) continue;
+                if (in.wagon>=0) glUniformMatrix4fv(uModel,1,GL_FALSE,
+                    s.rigidNode>=0 ? wagons[in.wagon].matrices[s.rigidNode] : in.m);
+                const CableSurface* strip = mt.cableStrip && in.cable >= 0 ? &cables[in.cable] : nullptr;
+                if (strip && !in.powered && strip->idle <= 0.f) continue;
                 if (ii == 0 && !boxVisible(planes, s.bmin, s.bmax)) continue;
                 if (lit && ii == 0) {
                     const L4& want = si < subLights.size() ? subLights[si] : none;
@@ -1464,7 +1562,16 @@ void Level::draw(const float* viewProj, const float* camPos, const float planes[
                 if (s.mat != cur) {
                     cur = s.mat;
                     bindMat(mt);
-                    if (!in.powered) glUniform4f(uEm, 0, 0, 0, 0);
+                    if (strip) {
+                        // Keep diffuse alpha and blue emission in phase. Direction
+                        // and rate vary even between two feeds on the same panel.
+                        const float* uv = in.powered ? strip->on : strip->off;
+                        const float gain = in.powered ? strip->glow : strip->idle;
+                        glUniform4fv(uBaseUV, 1, uv);
+                        glUniform4fv(uEmUV, 1, uv);
+                        glUniform4f(uEm, gain*mt.emisMul[0], gain*mt.emisMul[1],
+                                    gain*mt.emisMul[2], mt.etex ? 1.f : 0.f);
+                    } else if (!in.powered) glUniform4f(uEm, 0, 0, 0, 0);
                     glUniform1f(uAlpha, mt.alphaRef);
                     glUniform1f(uBlendA, mt.blend ? (mt.decal ? 1.f : 0.45f) : 0.f);
                     if (mt.decal) { glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(-1.f, -4.f); } else glDisable(GL_POLYGON_OFFSET_FILL);
@@ -1599,6 +1706,8 @@ void Level::updateSunShadow(const float* cam) {
             const Material& mt = mats[sm.mat];
             if (mt.skip || mt.blend || mt.unlit) continue;
             if (ii == 0 && !boxVisible(pl, sm.bmin, sm.bmax)) continue;
+            if (in.wagon>=0) glUniformMatrix4fv(shModel,1,GL_FALSE,
+                sm.rigidNode>=0 ? wagons[in.wagon].matrices[sm.rigidNode] : in.m);
             if (sm.mat != cur) { cur = sm.mat; glBindTexture(GL_TEXTURE_2D, mt.tex); glUniform1f(shAlpha, mt.alphaRef); }
             glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)sm.triCount * 3, GL_UNSIGNED_SHORT, (void*)(uintptr_t)(sm.iStart * 2), (GLint)sm.vStart);
             nd++;

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <algorithm>
 #include "archive.h"
+#include "anim.h"
 #include "collision.h"
 
 struct Material {
@@ -34,6 +35,7 @@ struct Material {
     float baseUV[4] = {1, 1, 0, 0}; // BaseUVScaleScroll (USE_BASE_UV_SCROLL)
     float emisUV[4] = {1, 1, 0, 0}; // EmissiveUVScaleScroll (USE_EMISSIVE_UV_SCROLL)
     bool emisUVOn = false;
+    bool cableStrip = false;
     float specMul = 1.f;        // fSpecularMultiplier
     bool unlit = false;         // [Options] Lighting = 0 / NO_LIGHTING
     bool moppOff = false;       // треугольники из .mopp игроку не мешают (PhysicsCollisionGroup 0/3/5/6, дождь, навигация)
@@ -51,6 +53,7 @@ struct Material {
 
 struct SubMesh {
     int mat;
+    int8_t rigidNode = -1;
     uint32_t vStart, iStart, triCount;
     float bmin[3], bmax[3];
 };
@@ -97,12 +100,21 @@ struct LightUniforms {
     void init(GLuint prog);
 };
 
+// A QCable can share its material with another feed going the other way.
+// The outer sleeve is static. Only the inner "kabel_em" strip scrolls.
+struct CableSurface {
+    float on[4] = {-.03f, 1, 1.3f, 2}, off[4] = {1, 1, 0, 0};
+    float glow = 8.f, idle = 1.f;
+};
+
 struct Instance {
     int model;
     float m[16];            // матрица мира (по столбцам)
     float c[3], r;          // описанная сфера в мире
     bool hidden = false;    // подобранный предмет и т.п.
     bool powered = true;    // cable instances keep their geometry when the circuit is off
+    int cable = -1;
+    int wagon = -1;
     bool dyn = false;       // может пропасть/двигаться — рисуется отдельно
     bool merged = false;    // вошёл в пакет неподвижной геометрии
     bool mergeDyn = false;  // физ. предмет: в пакете, пока покоится; при первом движении вырезается
@@ -120,6 +132,17 @@ public:
     bool addProp(const Archives& A, const std::string& meshPath, const float* m, bool collide);
     // то же, но возвращает номер экземпляра (-1 — нет модели); для предметов, которые можно подобрать
     int addPropInstance(const Archives& A, const std::string& meshPath, const float* m, bool collide, bool hidden = false);
+    void bindWagon(const Archives& A, int id, const std::string& base);
+    void playWagon(int id, const std::string& action);
+    bool hasWagons() const { return !wagons.empty(); }
+#ifdef HR_PC
+    float wagonLiftZ() const {
+        if (wagons.empty()) return 0;
+        const auto& w=wagons.front();
+        return w.bonesWorld[16*w.bones[0]+14];
+    }
+#endif
+    void stepWagons(float dt);
     std::string matInfo(int m) const { return m >= 0 && m < (int)mats.size() ? mats[m].name + " / " + mats[m].diffuse + " / " + mats[m].shader : std::string("-"); }
     float matTime = 0.f;   // время для прокрутки UV материалов (BaseUVScaleScroll)
     const std::vector<float>& instColTris(int i) const { static const std::vector<float> none; return i >= 0 && i < (int)inst.size() ? models[inst[i].model].colTris : none; }
@@ -212,6 +235,12 @@ public:
         if (id >= 0 && id < (int)inst.size()) inst[id].powered = powered;
     }
     bool isPowered(int id) const { return id >= 0 && id < (int)inst.size() && inst[id].powered; }
+    void setCable(int id, const CableSurface& surface) {
+        if (id < 0 || id >= (int)inst.size()) return;
+        inst[id].cable = (int)cables.size();
+        cables.push_back(surface);
+    }
+    bool hasCableStrip(int id) const;
     void lightsOff(int instId) {
         if (instId < 0) return;
         for (auto& L : lights) if (L.inst == instId) { L.col[0] = L.col[1] = L.col[2] = 0; }
@@ -274,6 +303,16 @@ private:
     std::vector<Model> models;
     std::map<std::string, int> modelIdx;
     std::vector<Instance> inst;
+    std::vector<CableSurface> cables;
+    struct Wagon {
+        Skeleton skeleton;
+        Clip clips[3];
+        int id = -1, clip = 0, bones[4] = {};
+        float time = 0, matrices[4][16] = {};
+        std::vector<Xform> pose;
+        std::vector<float> bonesWorld, palette;
+    };
+    std::vector<Wagon> wagons;
     std::vector<int> texQueue;
     int texDone = 0;
     int texReported = -1, diffuseCount = 0, upscaleCount = 0;

@@ -25,7 +25,7 @@ void Menu::switchOverlay(int target) {
 
 void Menu::selectOverlay(int idx) {
     if(binding>=0) { captureKey(AKEYCODE_ESCAPE,true); return; }
-    if(idx==restartHit) { int i=savedLevel(); if(i>=0) activate(100+i); return; }
+    if(idx==restartHit) { int i=savedLevel(); if(i>=0){activate(100+i);pending.fromCheckpoint=true;} return; }
     if(idx<=-100) { sfx(sClick,.65f); switchOverlay(-100-idx); return; }
     if(idx>=0 && idx<(int)pages[page].items.size() && pages[page].items[idx].enabled)
         activate(pages[page].items[idx].id);
@@ -124,7 +124,7 @@ bool Menu::drawOverlay(int W,int H) {
         quad(0,0,px*3,h,ice,.7f);
         stripes(x,.096f*h,.023f*h,ice);
         text("D I M O B O X",x+.044f*h,.096f*h,.025f*h,muted,0,width*.65f);
-        text("BETA  39.1",x+width,.096f*h,.025f*h,ice,2,width*.31f);
+        text("BETA  40",x+width,.096f*h,.025f*h,ice,2,width*.31f);
         text("HARD RESET",x,.192f*h,.122f*h,white,0,width);
         text("R E D U X",x+.003f*h,.271f*h,.046f*h,orange,0,width*.5f);
         quad(x+.188f*h,h*.271f,width-.188f*h,px,orange,.93f,.04f);
@@ -147,7 +147,7 @@ bool Menu::drawOverlay(int W,int H) {
             target(x,top,width,pitch,i);
         };
         if(resume) action(0,pg.items[0].text,true);
-        if(restart>=0) action(restartHit,T("С начала главы  /  ","Restart chapter  /  ")+pages[1].items[restart].text,true);
+        if(restart>=0) action(restartHit,T("Продолжить  /  ","Continue  /  ")+pages[1].items[restart].text,true);
         action(1,(resume || restart>=0) ? T("Выбор уровня","Select level") : T("Играть","Play"),!resume && restart<0);
         action(3,T("Настройки","Settings"));
         action(pageHit(4),T("Графика","Graphics"));

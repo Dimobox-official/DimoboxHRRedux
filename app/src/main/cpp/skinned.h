@@ -33,7 +33,11 @@ public:
     struct Sub { uint32_t iStart, triCount; GLuint tex; bool visible; std::string name; GLuint ntex = 0; int fx = 0;
                  float c[3] = {0, 0, 0}; int bone = 0; bool debris = false; uint8_t part = 0; };   // центр в позе привязки, главная кость, обломок
     std::vector<Sub> subs;
-    struct Group { GLuint tex; uint32_t first, count; GLuint ntex; uint8_t part = 0; };   // видимые подсетки, собранные по текстурам
+    // The local player needs independently selectable legs and head. Keep one
+    // index buffer for both eyes, the first-person rig and the chase camera.
+    enum View : uint8_t { Standard = 1, FullAvatar = 2, Legs = 4 };
+    bool localAvatar = false;
+    struct Group { GLuint tex; uint32_t first, count; GLuint ntex; uint8_t part = 0, views = Standard; };
     // материал (как opaque.hlsl): Emissive из .rhsm, fEmissiveMultiplier / fSpecularMultiplier / EnvMap из <папка>/materials/<Material>.mat
     struct Mat { GLuint etex = 0, env = 0; float em[3] = {1, 1, 1}; float spec = 1.f; float envK[3] = {1, 1, 1}; bool envCol = false; bool fromMat = false; };
     std::map<GLuint, Mat> mats;   // ключ — текстура цвета группы
@@ -65,7 +69,7 @@ public:
     bool init();
     void begin(const float* viewProj, const float* cam, const float* fog, float fogD, float fogMax);
     // palette — 16 float на кость; model — матрица мира
-    void draw(const SkinnedModel& m, const float* model, const std::vector<float>& palette, float flash = 0, bool bodyOnly = false, GLuint vaoOverride = 0, uint8_t detached = 0);
+    void draw(const SkinnedModel& m, const float* model, const std::vector<float>& palette, float flash = 0, bool bodyOnly = false, GLuint vaoOverride = 0, uint8_t detached = 0, SkinnedModel::View view = SkinnedModel::Standard);
     // обломки: одна палитра (поза в момент гибели), у каждого своя матрица (16 float) — idx в m.pieces
     void drawPieces(const SkinnedModel& m, const std::vector<float>& palette, const float* models, const int* idx, int n);
     void end();

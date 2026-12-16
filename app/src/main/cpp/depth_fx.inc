@@ -1,7 +1,7 @@
 // Ambient obscurance and wet reflections are evaluated before foreground layers.
 // Input Z comes from the current perspective projection, not a linear depth buffer.
 static bool wantDepthFx(const App& a) {
-    const auto& f=a.menu.flags;
+    const auto f=frameSettings(a);
     return !a.depthFxBlocked && !a.inMenu && !a.cardboard && !f.cardboard && !vrActive() && a.gameOk
         && (f.ao>0 || (a.game.rainEnabled() && !f.lowCostWet && f.ssr>0 && f.wetness>0 && f.reflection && f.reflectGain>0));
 }
@@ -180,7 +180,7 @@ static void applyDepthFx(App& a, const float* P, const float* V) {
     glViewport(0,0,(a.fbW+1)/2,(a.fbH+1)/2);
     GLuint p=a.depthProg[0];
     pass(p,a.fbTex);
-    const auto& f=a.menu.flags;
+    const auto f=frameSettings(a);
     float view[]={V[0],V[1],V[2],V[4],V[5],V[6],V[8],V[9],V[10]};
     glUniformMatrix3fv(glGetUniformLocation(p,"uView"),1,GL_FALSE,view);
     glUniform2f(glGetUniformLocation(p,"uCam"),a.cam[0],a.cam[1]);

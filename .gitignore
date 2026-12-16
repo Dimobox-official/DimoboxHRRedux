@@ -22,3 +22,5 @@ release_beta37/
 release_beta38/
 release_beta39/
 release_beta39_1/
+release_beta40/
+!app/src/main/assets/sandbox/pc_arch_dimobox_sandbox.bin
