@@ -442,12 +442,21 @@ private:
 public:
     // дождь (areamodifiervolume: RainEnabled, RainBoxMaxZ, fx_rain_cylinder / _light): капли вокруг игрока,
     // Под крышами сухо. Клетки 0,5 м при высоком качестве и 1 м на слабых устройствах.
-    void setRain(bool on, float top, float density) { rainOn = on; rainTop = top; rainK = density; drops.clear(); splashes.clear(); rainMap.clear(); }
-    bool rainEnabled() const { return rainOn && rainK > 0.f; }
+    void setRain(bool on, float top, float density);
+    // Sandbox: 0 clear, 1 rain, 2 snow, 3 thunderstorm. Snow leaves the lens dry.
+    void setSandboxWeather(int mode, float top, float density=1.f);
+    int weatherMode() const { return sbWeather; }
+    int weatherDrawn() const { return sbDrawn; } // In-frustum flakes/streaks submitted for the last eye.
+    bool rainEnabled() const { return rainOn && sbWeather != 2 && rainK > 0.f; }
     bool rainExposed(const Level& lvl, const float* cam);
+    void updateFly(const Archives& A, const Level& l, const Player& pl, const float* eye, const float* fwd, float dt) {
+        updateRain(l,eye,dt);
+        updateAvatar(A,pl,fwd,dt);
+    }
+    bool hasBodyPose() const { return bodyOk && !avatar.palette.empty(); }
 private:
     bool rainOn = false; float rainTop = 30, rainK = 1;
-    struct Drop { float p[3], gz, v, vx, vy; };
+    struct Drop { float p[3], gz, v, vx, vy, phase, size; };
     struct Splash { float p[3], life; };
     std::vector<Drop> drops;
     std::vector<Splash> splashes;
@@ -457,6 +466,13 @@ private:
     float rainGround(const Level& lvl, float x, float y);
     void updateRain(const Level& lvl, const float* eye, float dt);
     void drawRain(const float* cam);
+    int sbWeather = 0, sbDrawn = 0;
+    float sbWeatherTime = 0;
+    uint32_t weatherSeed = 0x7d13e749u;
+    GLuint weatherAtlas = 0;
+    std::vector<float> weatherVerts;
+    void updateSandboxWeather(const Level& lvl, const float* eye, float dt);
+    void drawSandboxWeather(const float* VP, const float* cam, const float* R, const float* U);
     Sfx sElStart, sElSpark, sElExpl, sFanExpl, sDebris, sCrash;
     Sfx sLeviEngine, sLeviShoot, sLeviRocket, sLeviPain, sLeviBoom;   // dlc1_character_levi
     Sfx sZombHit, sZombGib, sZombTaunt, sZombAttack, sZombPain, sZombDeath, sZombStep;

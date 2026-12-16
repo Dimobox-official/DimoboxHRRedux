@@ -235,10 +235,10 @@ static bool vrSandboxMenu(App& a,float dt){
             else if(!vrSb.pointing||(target>=0&&target<9)){
                 const bool changedView=(sb.tab==0||sb.tab==5)&&sb.cell==2;
                 const int previousObjects=sb.activeCount();
-                if(sb.tab==1&&sb.cell==7){vrSandboxInteract(a);sb.toggle(a);}
+                if(sb.tab==1&&sb.cell==8){vrSandboxInteract(a);sb.toggle(a);}
                 else sb.action(a,sb.cell);
                 if(changedView){v.fade=.7f;vrSb.chasing=false;}
-                if(sb.tab==1&&sb.cell>=5&&sb.cell<=6&&sb.activeCount()>previousObjects)
+                if(sb.tab==1&&sb.cell>=5&&sb.cell<=7&&sb.activeCount()>previousObjects)
                     sb.message(a,"X  /  Войти в транспорт");
                 if(sb.tab==5&&sb.cell==7){v.noclip=false;v.fade=1;}
                 if(sb.tab==4||(sb.tab==0&&sb.cell<=1)){

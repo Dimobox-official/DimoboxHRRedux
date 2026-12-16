@@ -69,6 +69,7 @@ static bool sbReadMesh(std::vector<uint8_t>& b,std::vector<std::vector<float>>& 
     }
     return b.size()==off;
 }
+#include "jeep_mesh.inc"
 void Sandbox::initRenderer(App& a){
     glActiveTexture(GL_TEXTURE0);
     int converted=0;
@@ -77,13 +78,19 @@ void Sandbox::initRenderer(App& a){
         std::vector<uint8_t> b;
         std::vector<std::vector<float>> data;std::vector<Image> images;
         mesh.local=a.A.read(std::string("data/dimobox/")+names[i]+".dms",b)&&sbReadMesh(b,data,images);
-        if(!mesh.local){data.clear();images.clear();sbBuiltIn(i,data.emplace_back());images.emplace_back();}
+        if(!mesh.local){
+            data.clear();images.clear();
+            if(i==Jeep)sbJeepMesh(data,images);
+            else {sbBuiltIn(i,data.emplace_back());images.emplace_back();}
+        }
         else converted++;
         float lo[3]={1e6f,1e6f,1e6f},hi[3]={-1e6f,-1e6f,-1e6f};
         for(auto& v:data)for(size_t n=0;n<v.size();n+=8){
             if(mesh.local){
                 for(int k=0;k<3;k++)v[n+k]*=.0254f;
-                if(i<Crate)for(int k:{0,1,3,4})v[n+k]*=-1;
+                // Source vehicles face -Y (the airboat fan and rudders are at +Y).
+                // Turn the asset and its normals together, keeping the driving axis +Y.
+                if(i<Crate||i>=Car)for(int k:{0,1,3,4})v[n+k]*=-1;
             }
             for(int k=0;k<3;k++){lo[k]=std::min(lo[k],v[n+k]);hi[k]=std::max(hi[k],v[n+k]);}
         }
@@ -122,23 +129,9 @@ void main(){
 out vec3 ray;uniform mat4 vp;uniform vec3 eye;
 void main(){vec2 xy=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2))*2.-1.;
  vec4 world=inverse(vp)*vec4(xy,0.,1.);ray=world.xyz/world.w-eye;gl_Position=vec4(xy,.99999,1.);})";
-    const char* skyFS=R"(#version 300 es
-precision highp float;in vec3 ray;out vec4 color;uniform vec3 weather;
-float noise2(vec2 uv){vec2 b=floor(uv),q=fract(uv);q=q*q*(3.-2.*q);
- vec4 d=dot(b,vec2(51.,113.))+vec4(0.,51.,113.,164.);
- vec4 v=fract(sin(d)*13279.);return mix(mix(v.x,v.y,q.x),mix(v.z,v.w,q.x),q.y);}
-void main(){
- vec3 d=normalize(ray);float up=clamp(d.z,0.,1.);
- vec3 sky=mix(vec3(.78,.87,.94),vec3(.086,.36,.68),pow(up,.55));
- vec2 uv=d.xy*2.7/max(.12,d.z+.14)+vec2(weather.z*.015,0.);
- float cloud=.56*noise2(uv)+.28*noise2(uv*2.4)+.16*noise2(uv*5.);
- sky=mix(sky,vec3(.98,.985,.99),smoothstep(.42,.75,cloud)*smoothstep(.02,.30,up));
- sky=mix(sky,vec3(.19,.265,.34)+cloud*.31,weather.y*.82);
- float sun=max(dot(d,normalize(vec3(.46,-.53,.71))),0.);
- sky+=vec3(1.,.84,.62)*(pow(sun,550.)+pow(sun,12.)*.32)*(1.-weather.y*.8);
- sky=mix(sky,sky*vec3(.046,.089,.20)+vec3(.65,.77,.94)*pow(sun,1300.),weather.x);
- color=vec4(sky,1.);
-})";
+    const char* skyFS=
+#include "sandbox_sky.inc"
+    ;
     sky=compileProgram(skyVS,skyFS);glGenVertexArrays(1,&emptyVao);
     LOGI("sandbox: models=%d/%d renderer=%d sky=%d",converted,int(Count),int(program!=0),int(sky!=0));
 }
@@ -147,11 +140,13 @@ void Sandbox::drawSky(const float* vp,const float* eye,float time){
     glDisable(GL_CULL_FACE);glDisable(GL_BLEND);glDisable(GL_DEPTH_TEST);glDepthMask(GL_FALSE);
     glUseProgram(sky);glUniformMatrix4fv(glGetUniformLocation(sky,"vp"),1,GL_FALSE,vp);
     glUniform3fv(glGetUniformLocation(sky,"eye"),1,eye);
-    glUniform3f(glGetUniformLocation(sky,"weather"),float(night),float(rain),time);
+    glUniform4f(glGetUniformLocation(sky,"weather"),float(night),storm?1.f:rain?.82f:snow?.67f:0.f,time,float(snow));
+    glUniform4f(glGetUniformLocation(sky,"lunar"),cosf(moonYaw),sinf(moonYaw),float(moon),float(stars));
+    glUniform4f(glGetUniformLocation(sky,"storm"),cosf(boltYaw),sinf(boltYaw),flash,float(mist));
     glBindVertexArray(emptyVao);glDrawArrays(GL_TRIANGLES,0,3);glBindVertexArray(0);
     glDepthMask(GL_TRUE);glEnable(GL_DEPTH_TEST);
 }
-void Sandbox::drawModel(App& a,int id,const float* m,const float* vp,const float* eye,float glow){
+void Sandbox::drawModel(App& a,int id,const float* m,const float* vp,const float* eye,float glow,const Prop* prop){
     if(!program)return;
     glUseProgram(program);
     glUniformMatrix4fv(glGetUniformLocation(program,"vp"),1,GL_FALSE,vp);
@@ -165,16 +160,32 @@ void Sandbox::drawModel(App& a,int id,const float* m,const float* vp,const float
     auto draw=[](const Part& p){
         glBindTexture(GL_TEXTURE_2D,p.tex);glBindVertexArray(p.vao);glDrawArrays(GL_TRIANGLES,0,p.n);
     };
-    if(id==Count)draw(beamPart);else for(auto& p:models[id].parts)draw(p);
+    if(id==Count){draw(beamPart);return;}
+    auto& mesh=models[id];
+    if(id!=Jeep||mesh.local||!prop||mesh.parts.size()!=5){
+        for(auto& p:mesh.parts)draw(p);
+        return;
+    }
+    draw(mesh.parts[0]);
+    for(int i=0;i<4;i++){
+        const float pivot[]={(i&1)?.885f:-.885f,i<2?1.34f:-1.34f,.425f};
+        const float angle=i<2?prop->steer:0.f;
+        const float s=sinf(angle),c=cosf(angle),r=sinf(prop->spin),u=cosf(prop->spin);
+        float local[]={c,s,0,0,-s*u,c*u,r,0,s*r,-c*r,u,0,pivot[0],pivot[1],pivot[2],1};
+        for(int k=0;k<3;++k)for(int j=0;j<3;++j)local[12+k]-=local[4*j+k]*pivot[j];
+        float transform[16];mul(m,local,transform);
+        glUniformMatrix4fv(glGetUniformLocation(program,"model"),1,GL_FALSE,transform);
+        draw(mesh.parts[i+1]);
+    }
 }
 void Sandbox::render(App& a,const float* vp,const float* eye,const float* fwd,const float* vrGrip){
     if(!active||!program)return;
     glDisable(GL_BLEND);glDisable(GL_CULL_FACE);glEnable(GL_DEPTH_TEST);
     for(int i=0;i<int(props.size());i++)if(props[i].type>=0){
         auto& p=props[i];float m[16];matrix(p,m);
-        drawModel(a,p.type,m,vp,eye,held==i?.55f:p.fixed?.12f:0);
+        drawModel(a,p.type,m,vp,eye,held==i?.55f:p.fixed?.12f:0,&p);
     }
-    if(item>=0&&ride<0&&!a.fly&&(!a.game.vr||vrGrip)&&(!a.game.hasAvatarViewModel()||third||vrGrip)){
+    if(item>=0&&ride<0&&(!a.fly||third)&&(!a.game.vr||vrGrip)&&(!a.game.hasAvatarViewModel()||third||vrGrip)){
         float m[16]={};
         if(vrGrip)memcpy(m,vrGrip,64);
         else if(third)memcpy(m,a.game.avatarHand,64);

@@ -29,7 +29,8 @@ void Game::updateAvatar(const Archives& A, const Player& pl, const float* fwd, f
 void Game::drawAvatar(const float* cam) {
     if (!bodyOk || avatarView == 0 || avatar.palette.empty()) return;
     const float dx=cam[0]-avatar.model[12], dy=cam[1]-avatar.model[13];
-    const bool legs = avatarView==1 || dx*dx+dy*dy<.11f;
+    const float dz=cam[2]-(avatar.model[14]+1.f);
+    const bool legs = avatarView==1 || (dx*dx+dy*dy<.11f && fabsf(dz)<1.15f);
     // The existing first-person sword clips already draw the whole suit.
     if (legs && katana && !vr && !avatarExternalItem && avatarView==1) return;
     const float ambient = rend.ambBoost;

@@ -1,4 +1,7 @@
 // Screen geometry is identical for touch, controller navigation and desktop clicks.
+static const char* const sbTabs[]={"Инструменты","Объекты","Роботы","Мир и свет","Half-Life 2","Игрок","Погода"};
+static constexpr int sbTabCount=int(sizeof(sbTabs)/sizeof(sbTabs[0]));
+static constexpr float sbTabPitch=.652f/sbTabCount;
 struct SbLayout {
     float x,y,w,h,tab,step,r,gap;
     SbLayout(int width,int height) {
@@ -11,7 +14,7 @@ struct SbLayout {
         if(v<.152f*h && u>w-.17f*h)return 99;
         v-=h*.184f;
         if(v<0)return -1;
-        if(u<tab&&v<.656f*h)return 20+int(v/(.11f*h));
+        if(u<tab&&v<.652f*h)return 20+std::min(sbTabCount-1,int(v/(sbTabPitch*h)));
         u-=tab+gap;
         int col=int(u/(step+gap)),row=int(v/(r+gap));
         if(u>=0&&col<3&&row<3&&u-col*(step+gap)<step&&v-row*(r+gap)<r)return row*3+col;
@@ -34,15 +37,16 @@ static void sbText(App& a,int w,int h,const std::string& str,float x,float y,flo
 static void sbRect(App& a,float x,float y,float w,float h,int color,float alpha=1.f){
     uiRect(a,x,y,w,h,((color>>16)&255)/255.f,((color>>8)&255)/255.f,(color&255)/255.f,alpha,0);
 }
-static const char* const sbTabs[]={"Инструменты","Объекты","Роботы","Мир и свет","Half-Life 2","Игрок"};
 static const char* const sbCells[][9]={
     {"Физган","Тулган","Сменить вид","Зафиксировать","Повернуть","Отпустить","Ближе","Дальше","Убрать всё"},
-    {"Ящик","Бочка","Стул","Конус","Ограждение","Багги","Аэролодка","Сесть / выйти","Убрать всё"},
+    {"Ящик","Бочка","Стул","Конус","Ограждение","Багги","Аэролодка","Джип","Сесть / выйти"},
     {"Разведчик","Горилла","Подрывник","Погрузчик","Гренадёр","Леви","Три робота","Убрать роботов","Бессмертие"},
     {"Дождь","Ночь","Обработка","Bloom","HDR","Отражения","Виньетка","FXAA","Сбросить"},
     {"Пистолет","ПП","Дробовик","Импульсная","Арбалет","Ракетница","Монтировка","Револьвер","Арсенал HR"},
-    {"Бессмертие","Беск. патроны","Сменить вид","Аптечка","Патроны","Энергия","Пополнить всё","К точке старта","Перезарядка"}
+    {"Бессмертие","Беск. патроны","Сменить вид","Аптечка","Патроны","Энергия","Пополнить всё","К точке старта","Перезарядка"},
+    {"Дождь","Снег","Гроза и молнии","Ночь","Луна","Звёзды","Туман","Сила осадков","Ясный день"}
 };
+static_assert(sizeof(sbCells)/sizeof(sbCells[0])==sbTabCount);
 void Sandbox::toggle(App& a){
     if(!active)return;
     open=!open;releaseControls(a);lockFire=true;rep=0;
@@ -51,7 +55,7 @@ void Sandbox::toggle(App& a){
 }
 void Sandbox::key(App& a,int k){
     if(k==AKEYCODE_ESCAPE||k==AKEYCODE_BACK){toggle(a);return;}
-    if(k==AKEYCODE_Q||k==AKEYCODE_E||k==AKEYCODE_TAB){tab=(tab+(k==AKEYCODE_Q?5:1))%6;cell=0;}
+    if(k==AKEYCODE_Q||k==AKEYCODE_E||k==AKEYCODE_TAB){tab=(tab+(k==AKEYCODE_Q?sbTabCount-1:1))%sbTabCount;cell=0;}
     if(k==AKEYCODE_DPAD_LEFT||k==AKEYCODE_A)cell=(cell+8)%9;
     if(k==AKEYCODE_DPAD_RIGHT||k==AKEYCODE_D)cell=(cell+1)%9;
     if(k==AKEYCODE_DPAD_UP||k==AKEYCODE_W)cell=(cell+6)%9;
@@ -77,10 +81,10 @@ void Sandbox::action(App& a,int i){
         if(i==6||i==7)distance=std::clamp(distance+(i==6?-1.f:1.f),2.4f,24.f);
     }
     if(tab==1){
-        if(i<7)place(a,Crate+i);
-        if(i==7)interact(a);
+        if(i<8)place(a,Crate+i);
+        if(i==8)interact(a);
     }
-    if((tab==0||tab==1)&&i==8){
+    if(tab==0&&i==8){
         if(ride>=0)interact(a);
         for(int k=0;k<int(props.size());++k)erase(a,k);
         message(a,"Созданные объекты убраны");
@@ -121,17 +125,18 @@ void Sandbox::action(App& a,int i){
         if(i==8){g.god=!g.god;stay=true;}
     }
     if(tab==3){
-        if(i==0)rain=!rain;
-        if(i==1)night=!night;
+        if(i==0)changeWeather(a,storm?2:0);
+        if(i==1)changeWeather(a,3);
         if(i==2)post=!post;
         if(i==3)quality.bloom=!quality.bloom;
         if(i==4)hdr=!hdr;
         if(i==5)reflect=!reflect;
         if(i==6)quality.vignetteAmount=quality.vignetteAmount>.01f?0:.62f;
         if(i==7)quality.fxaa=!quality.fxaa;
-        if(i==8){rain=night=false;post=hdr=reflect=true;quality=a.menu.flags;}
-        weather(a);stay=true;
+        if(i==8){changeWeather(a,8);post=hdr=reflect=true;quality=a.menu.flags;}
+        stay=true;
     }
+    if(tab==6){changeWeather(a,i);stay=true;}
     if(tab==4){
         if(i==8){choose(a,-1);g.selectWeapon(0);}
         else if(models[Pistol+i].local||a.A.has("data/dimobox/pistol.dms"))choose(a,Pistol+i);
@@ -199,9 +204,9 @@ void Sandbox::drawMenu(App& a,int w,int h,bool vr){
     sbRect(a,0,0,w,h,0x00080f,.58f);
     sbRect(a,x,y,L.w,b,0x06161f,.96f);sbRect(a,x,y,L.w,b*.005f,cyan);
     sbRect(a,x,y+.151f*b,L.w,1,0x295160);
-    for(int i=0;i<6;i++)if(i==tab){
-        sbRect(a,x,top+.11f*b*i,L.tab,.1f*b,0x133743);
-        sbRect(a,x,top+.11f*b*i,.007f*b,.1f*b,orange);
+    for(int i=0;i<sbTabCount;i++)if(i==tab){
+        sbRect(a,x,top+sbTabPitch*b*i,L.tab,(sbTabPitch-.006f)*b,0x133743);
+        sbRect(a,x,top+sbTabPitch*b*i,.007f*b,(sbTabPitch-.006f)*b,orange);
     }
     for(int i=0;i<9;i++){
         float l=x+L.tab+L.gap+(i%3)*(L.step+L.gap),t=top+(i/3)*(L.r+L.gap);
@@ -213,8 +218,9 @@ void Sandbox::drawMenu(App& a,int w,int h,bool vr){
     label("ПЕСОЧНИЦА",x+.032f*b,y+.08f*b,.066f,L.w*.36f,white);
     label(hr::chapterId(a.levels[a.levelIdx])+"    /    "+std::to_string(activeCount())+" из 64",x+L.w-.19f*b,y+.083f*b,.036f,L.w*.46f,cyan,2);
     label("X",x+L.w-.08f*b,y+.08f*b,.057f,.08f*b,orange,1);
-    for(int i=0;i<6;i++)label(sbTabs[i],x+.032f*b,top+(.05f+i*.11f)*b,.039f,L.tab-.052f*b,i==tab?white:muted);
+    for(int i=0;i<sbTabCount;i++)label(sbTabs[i],x+.032f*b,top+(.044f+i*sbTabPitch)*b,.039f,L.tab-.052f*b,i==tab?white:muted);
     const bool fx[]={rain,night,post,quality.bloom,hdr,reflect,quality.vignetteAmount>.01f,quality.fxaa};
+    const bool skyFx[]={rain&&!storm,snow,storm,night,night&&moon,night&&stars,mist};
     for(int i=0;i<9;i++){
         float l=x+L.tab+L.gap+(i%3)*(L.step+L.gap),t=top+(i/3)*(L.r+L.gap);
         std::string value;
@@ -223,11 +229,13 @@ void Sandbox::drawMenu(App& a,int w,int h,bool vr){
         if(tab==5&&i==1)value=a.game.infAmmo?"ВКЛ":"ВЫКЛ";
         if((tab==5||tab==0)&&i==2)value=third?"3-е":"1-е";
         if(tab==4&&i<8)value=models[Pistol+i].local?"HL2":"НЕТ ПАКЕТА";
-        if(tab==1&&i<7)value=models[Crate+i].local?"SOURCE":"HR";
+        if(tab==1&&i<8)value=models[Crate+i].local?"SOURCE":"DIMObox";
+        if(tab==6&&i<7)value=skyFx[i]?"ВКЛ":"ВЫКЛ";
+        if(tab==6&&i==7)value=precipitation==0?"СЛАБО":precipitation==1?"СРЕДНЕ":"СИЛЬНО";
         label("0"+std::to_string(i+1),l+.026f*b,t+.054f*b,.033f,L.step*.25f,cell==i?orange:muted);
-        label(value,l+L.step-.022f*b,t+.054f*b,.028f,L.step*.58f,cyan,2);
+        label(value,l+L.step-.022f*b,t+.054f*b,.028f,L.step*.58f,value=="ВЫКЛ"?muted:cyan,2);
         label(sbCells[tab][i],l+.026f*b,t+.131f*b,.045f,L.step-.045f*b,white);
     }
-    label(a.time<noticeTo?notice:vr?"Стик   Выбор     X / A   Раздел     Курок   Принять     B   Назад":
+    label(tab==6?"Выберите осадки и время суток. Луна и звёзды включают ночной режим.":a.time<noticeTo?notice:vr?"Стик   Выбор     X / A   Раздел     Курок   Принять     B   Назад":
         "Q / E    Раздел       1–9    Действие       Esc    Закрыть",x+.035f*b,y+.922f*b,.032f,L.w-.07f*b,muted);
 }

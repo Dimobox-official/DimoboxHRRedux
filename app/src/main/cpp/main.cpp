@@ -339,6 +339,9 @@ static void releaseControls(App& a) {
 }
 #include "sandbox_world.inc"
 #include "sandbox_render.inc"
+#ifdef HR_PC
+#include "sandbox_drive_test.inc"
+#endif
 static void openTerminal(App& a) {
     if (!a.gameOk || !a.menuOk || !a.menu.uiFont().ok()) return;
     releaseControls(a);
@@ -2694,13 +2697,26 @@ static void collectHolograms(App& a, const float* cam, std::vector<Screens::Holo
 // ноклип: полёт сквозь стены (V / крестовина вниз на геймпаде); в VR — как L3
 static void toggleNoclip(App& a) {
     if (!a.level || !a.gameOk) return;
+    if(a.sb.active&&a.sb.ride>=0){
+        a.sb.interact(a);
+        if(a.sb.ride>=0)return;
+        memcpy(a.cam,a.player.pos,12);a.cam[2]+=Player::eye;
+    }
     if (vrActive()) { gVr.noclip = !gVr.noclip; if (gVr.noclip) stuckLog(a, nullptr, "ноклип VR"); a.player.vel[0] = a.player.vel[1] = a.player.vel[2] = 0; LOGI("ноклип VR %d", (int)gVr.noclip); return; }
     a.fly = !a.fly;
+    if(a.sb.active){
+        a.sb.orbit=false;
+        if(a.sb.held>=0)a.sb.grab(a,false);
+        a.sb.beam=false;
+        a.sb.lockFire=true;
+        if(a.fly&&a.sb.third)a.sb.message(a,"Обзор персонажа  /  Вращайте камеру");
+    }
     if (a.fly) stuckLog(a, nullptr, "ноклип");
     if (!a.fly) { a.player.pos[0] = a.cam[0]; a.player.pos[1] = a.cam[1]; a.player.pos[2] = a.cam[2] - Player::eye; a.player.vel[2] = 0; }
     LOGI("ноклип %d", (int)a.fly);
 }
 
+#include "sandbox_weather_test.inc"
 // буфер кадра 3D-сцены (масштаб разрешения, свечение, цветокоррекция зоны); false — не вышло
 static DebugFlags frameSettings(const App& a) {
     if(!a.sb.active||a.inMenu)return a.menu.flags;
@@ -3078,6 +3094,8 @@ static void frame(App& a) {
     const bool testEmp=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"emp");
     const bool testSandbox=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"sandbox");
     const bool testInventory=getenv("HR_SMOKE")&&getenv("HR_TEST_UI")&&!strcmp(getenv("HR_TEST_UI"),"inventory");
+    const bool testRide=getenv("HR_SMOKE")&&getenv("HR_TEST_UI")&&!strcmp(getenv("HR_TEST_UI"),"drive");
+    const bool testWeather=getenv("HR_SMOKE")&&getenv("HR_TEST_UI")&&!strcmp(getenv("HR_TEST_UI"),"weather");
     const bool testNovak=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"novak");
     if (testNovak) dt = .1f;
     if (testPower || testTerminal || testGorilla || testEmp || testSandbox) dt = 1.f/30.f;
@@ -3357,6 +3375,7 @@ static void frame(App& a) {
     if (vrOn) {   // VR-игра: свой ход, руки и стерео; без уровня — тёмный экран
         gVr.scrSet = false;
         if(a.sb.active && vrSandboxMenu(a,dt))return;
+        a.sb.advanceWeather(a,dt);
         if (a.level && a.level->ready() && a.gameOk && !a.fly && vrGameUpdate(a, dt)) { vrGameRender(a, dt); return; }
         gVr.scrSet = true; vrScreenTarget(); vrScreenPresent(a);
         return;
@@ -3386,8 +3405,9 @@ static void frame(App& a) {
     // движение
     if(a.sb.open)dt=0.f;
 #ifdef HR_PC
-    if(testInventory&&a.sb.active)dt=1.f/30.f;
+    if((testInventory||testRide||testWeather)&&a.sb.active&&!a.sb.open)dt=1.f/30.f;
 #endif
+    a.sb.advanceWeather(a,dt);
     float fwd[3] = {cosf(a.pitch) * cosf(a.yaw), cosf(a.pitch) * sinf(a.yaw), sinf(a.pitch)};
     float right[3] = {sinf(a.yaw), -cosf(a.yaw), 0};
     float speed = (a.fast ? 30.f : 7.f) * dt;
@@ -3413,13 +3433,14 @@ static void frame(App& a) {
         for (int k = 0; k < 3; k++) a.cam[k] += (fwd[k] * -sy + right[k] * sx) * speed;
         if (a.btnHeld == 1 || a.kJump || (gPad.btn & PAD_A)) a.cam[2] += speed;
         if (gPad.btn & PAD_B) a.cam[2] -= speed;
+        if(a.sb.active&&a.gameOk)a.sb.flyAvatar(a,dt);
     } else if (a.level && a.level->ready()) {
         float wish[2] = {cosf(a.yaw) * -sy + right[0] * sx, sinf(a.yaw) * -sy + right[1] * sx};
         float wl = sqrtf(wish[0] * wish[0] + wish[1] * wish[1]);
         if (wl > 1) { wish[0] /= wl; wish[1] /= wl; }
         // рывок (Redux: sm_dash_*): короткий бросок по направлению движения, затем пауза
         a.dashCd = std::max(0.f, a.dashCd - dt);
-        if (a.dashReq && a.dashCd <= 0 && a.player.onGround) {
+        if (a.sb.ride<0 && a.dashReq && a.dashCd <= 0 && a.player.onGround) {
             float dl = sqrtf(wish[0] * wish[0] + wish[1] * wish[1]);
             if (dl > 0.2f) { a.dashDir[0] = wish[0] / dl; a.dashDir[1] = wish[1] / dl; }
             else { a.dashDir[0] = cosf(a.yaw); a.dashDir[1] = sinf(a.yaw); }
@@ -3436,7 +3457,7 @@ static void frame(App& a) {
         // бег: расходует выносливость, восстанавливается после паузы
         // огонь на бегу: бег прерывается, выстрел идёт сразу (оружие в боевом положении)
         bool firingNow = a.fireId >= 0 || a.kFire || a.padFire || (gMouseBtn.load() & 1);
-        if (firingNow) wantSprint = false;
+        if (firingNow||a.sb.ride>=0) wantSprint = false;
         a.sprint = wantSprint && a.stamina > 0.05f && (a.sprint || a.stamina > 0.6f) && a.dashT <= 0;
         if (a.sprint) { a.stamina = std::max(0.f, a.stamina - dt); a.staminaCd = 0.2f; }
         else if ((a.staminaCd -= dt) <= 0) a.stamina = std::min(3.f, a.stamina + 0.5f * dt);
@@ -3444,7 +3465,11 @@ static void frame(App& a) {
         if (a.sprint && a.dashT <= 0) a.fovKick += (0.45f - a.fovKick) * std::min(1.f, dt * 5);   // SprintFovMultiplier
         bool wasAir = !a.player.onGround; float vz0 = a.player.vel[2];
         const float ox=a.player.pos[0], oy=a.player.pos[1], oz=a.player.pos[2];
-        if(a.sb.ride>=0)a.sb.drive(a,wish,sx,sy,dt);
+        if(a.sb.ride>=0){
+            a.sb.drive(a,wish,sx,sy,dt);
+            right[0]=sinf(a.yaw);right[1]=-cosf(a.yaw);
+            fwd[0]=-right[1]*cosf(a.pitch);fwd[1]=right[0]*cosf(a.pitch);
+        }
         if(!a.sb.open)a.player.update(a.level->col, dt, wish, true, a.jumpReq);
         stuckWatch(a, wish, dt);
         // приземление: Fall_SoftLanding 5 м/с, Fall_HardLanding 15 м/с — камера проседает и пружинит
@@ -3460,11 +3485,11 @@ static void frame(App& a) {
         auto& m = a.motion;
         const bool step = m.advance(dt,sqrtf(dx*dx+dy*dy),a.player.pos[2]-oz,side,
                                     a.player.onGround,wasAir,a.dashT>0);
-        if (step && a.gameOk) a.game.playStep();
+        if (step && a.gameOk && a.sb.ride<0) a.game.playStep();
         if (a.player.pos[2] < a.level->bmin[2] - 50.f) { beginLoad(a, false); return; }   // упал за карту
         a.cam[0] = a.player.pos[0]; a.cam[1] = a.player.pos[1]; a.cam[2] = a.player.pos[2] + Player::eye;
         {
-            const float strength = a.cardboard ? 0.f : a.menu.flags.cameraBob;
+            const float strength = (a.cardboard||a.sb.ride>=0) ? 0.f : a.menu.flags.cameraBob;
             const float bx = m.side * strength;
             a.cam[0] += right[0] * bx; a.cam[1] += right[1] * bx;
             a.cam[2] += m.height * strength;
@@ -3487,7 +3512,8 @@ static void frame(App& a) {
         const bool fire=a.fireId>=0||a.kFire||a.padFire||(gMouseBtn.load()&1);
         if(a.sb.active)a.sb.tick(a,a.cam,fwd,fire,dt);
         const bool canShoot=!a.upgradeOpen&&!a.sb.open&&!a.sb.lockFire&&a.sb.ride<0&&a.sb.item!=Sandbox::Phys&&a.sb.item!=Sandbox::Tool;
-        if (a.gameOk && !a.sb.open && a.game.update(a.A,*a.level,a.player,a.cam,fwd,canShoot&&fire,a.upgradeOpen?0.f:dt)) {
+        const float seatDir[]={cosf(a.sb.rideYaw),sinf(a.sb.rideYaw),0};
+        if (a.gameOk && !a.sb.open && a.game.update(a.A,*a.level,a.player,a.cam,a.sb.ride>=0?seatDir:fwd,canShoot&&fire,a.upgradeOpen?0.f:dt)) {
             showDefeat(a);
             return;
         }
@@ -3573,7 +3599,7 @@ static void frame(App& a) {
             float rk = a.gameOk && !a.fly ? a.game.recoil * a.game.recoil * 0.02f : 0.f;   // отдача подбрасывает взгляд
             float kY = a.gameOk && !a.fly ? a.game.kickY : 0.f, kP = a.gameOk && !a.fly ? a.game.kickP : 0.f;
             const float t = a.motion.clock;
-            const float pitchMotion = a.fly || a.cardboard ? 0.f : a.motion.pitch * quality.cameraBob;
+            const float pitchMotion = a.fly || a.cardboard || a.sb.ride>=0 ? 0.f : a.motion.pitch * quality.cameraBob;
             if (a.cardboard) sh = 0;
             const float sy = a.yaw + lYaw + kY + sh*(.006f*sinf(t*51)+.003f*sinf(t*97));
             const float sp = std::max(-1.55f, std::min(1.55f, a.pitch + lPitch + rk + kP + pitchMotion +
@@ -3581,7 +3607,7 @@ static void frame(App& a) {
             float vf[3] = {cosf(sp) * cosf(sy), cosf(sp) * sinf(sy), sinf(sp)};
             if (landView) { float p2 = std::max(-1.55f, std::min(1.55f, a.pitch + lPitch)), y2 = a.yaw + lYaw; viewF[0] = cosf(p2) * cosf(y2); viewF[1] = cosf(p2) * sinf(y2); viewF[2] = sinf(p2); }
             lookDir(a.cam, vf, V);
-            float rl = a.fly || a.cardboard ? 0.f : (a.motion.roll + lRoll) * quality.cameraRoll +
+            float rl = a.fly || a.cardboard || a.sb.ride>=0 ? 0.f : (a.motion.roll + lRoll) * quality.cameraRoll +
                        (a.gameOk ? a.game.kickR : 0.f) + sinf(t*43) * sh * .004f;
             if (fabsf(rl) > 1e-5f) {   // крен: поворот вида вокруг оси взгляда
                 float c = cosf(rl), sn = sinf(rl), Rz[16] = {c, sn, 0, 0, -sn, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, T[16];
@@ -3748,6 +3774,8 @@ static void frame(App& a) {
             }
 #endif
         }
+        if(testRide&&a.sb.active)testSandboxDrive(a,frames);
+        if(testWeather&&a.sb.active)testSandboxWeather(a,frames);
         if(testInventory&&a.sb.active){
             auto& g=a.game;auto& sb=a.sb;
             static int first=0;static bool single=false,busy=false,complete=false;
@@ -3958,7 +3986,7 @@ static void frame(App& a) {
         if (testTerminal && frames==36) a.upgradeSel=1;
         const bool objectiveReady = a.objectiveRemaining > 0.f && a.objectiveRemaining <= 4.2f;
         if (testSurvival && frames==69) a.survival.testAdvance(a.game,a.world,a.player.pos);
-        if (++frames == (testInventory ? 97 : testSandbox ? 77 : testSurvival ? 84 : testNovak ? 84 : testEmp ? 48 : testGorilla ? 72 : testPower ? 45 : testTerminal ? 65 : testObjectives ? 250 : 12) ||
+        if (++frames == (testRide ? 26 : testWeather ? 105 : testInventory ? 97 : testSandbox ? 77 : testSurvival ? 84 : testNovak ? 84 : testEmp ? 48 : testGorilla ? 72 : testPower ? 45 : testTerminal ? 65 : testObjectives ? 250 : 12) ||
             (testObjectives && objectiveReady)) {
             if (testObjectives) LOGI("smoke: objectives %s title=%s status=%d tasks=%zu queue=%zu looks=%zu time=%.2f",
                 objectiveReady ? "visible" : "timeout", a.objective.title.c_str(), (int)a.objective.status,
@@ -4167,11 +4195,7 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
         else if (b == 3) { if (a.fly) a.fast = !a.fast; else a.dashReq = true; }
         else if (b == 8) { a.game.toggleFlashlight(); }
         else if (b == 7) { if (a.useEnt >= 0) useInteract(a); }
-        else if (b == 2) {
-            a.fly = !a.fly;
-            if (a.fly) stuckLog(a, nullptr, "ноклип");
-            if (!a.fly) { a.player.pos[0] = a.cam[0]; a.player.pos[1] = a.cam[1]; a.player.pos[2] = a.cam[2] - Player::eye; a.player.vel[2] = 0; }
-        }
+        else if (b == 2) toggleNoclip(a);
         else if (b == 1) { a.btnHeld = 1; a.jumpReq = true; }
         else if (b == 5) {if(a.sb.active)a.sb.choose(a,-1);a.game.cycleWeapon();}
         else if (b == 6) {if(a.sb.active)a.sb.choose(a,-1);a.game.nextMode(1);}

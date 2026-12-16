@@ -5,15 +5,15 @@
 struct App;
 struct Sandbox {
     enum Shape {Phys, Tool, Pistol, Compact, Shot, Pulse, Bow, Rocket, Bar, Magnum,
-                Crate, Drum, Chair, Cone, Block, Car, Boat, Count};
+                Crate, Drum, Chair, Cone, Block, Car, Boat, Jeep, Count};
     static constexpr const char* names[] = {"phys","tool","pistol","smg","shotgun","pulse","crossbow","rocket","crowbar","revolver",
-                                            "crate","drum","chair","cone","block","car","boat"};
+                                            "crate","drum","chair","cone","block","car","boat","jeep"};
     struct Part { GLuint vao=0,vbo=0,tex=0; int n=0; };
     struct Mesh { std::vector<Part> parts; float lo[3]{},hi[3]{}; bool local=false; };
     struct Prop {
         int type=-1,box=-1; float p[3]{},v[3]{},yaw=0;
         bool fixed=false;
-        float tilt=0,spin=0,yawRate=0,tipRate=0,sleep=0;
+        float tilt=0,spin=0,yawRate=0,tipRate=0,sleep=0,steer=0;
         bool grounded=false;
     };
     std::array<Mesh,Count> models;
@@ -22,6 +22,10 @@ struct Sandbox {
     Part beamPart;
     LightUniforms lights;
     bool active=false,open=false,third=false,night=false,rain=false,hdr=true,post=true;
+    bool snow=false,storm=false,moon=true,stars=true,mist=false;
+    int precipitation=1;
+    float moonYaw=0,boltYaw=0,stormTime=0,flash=0,flightYaw=0;
+    bool orbit=false;
     bool prevFire=false,lockFire=false,wasThird=false;
     int tab=0,cell=0,held=-1,ride=-1,item=-1,lastGun=0,oldMode[2]{},oldGun=0;
     bool oldKatana=false;
@@ -43,6 +47,9 @@ struct Sandbox {
     void init(App& a);
     void close(App& a);
     void weather(App& a);
+    void changeWeather(App& a,int index);
+    void advanceWeather(App& a,float dt);
+    void flyAvatar(App& a,float dt);
     void choose(App& a,int id);
     void toggle(App& a);
     void action(App& a,int index);
@@ -63,6 +70,6 @@ struct Sandbox {
     void render(App& a,const float* vp,const float* eye,const float* fwd,const float* vrGrip=nullptr);
     void matrix(const Prop& p,float* m) const;
     void box(App& a,Prop& p);
-    void drawModel(App& a,int kind,const float* m,const float* vp,const float* eye,float glow=0);
+    void drawModel(App& a,int kind,const float* m,const float* vp,const float* eye,float glow=0,const Prop* prop=nullptr);
     int activeCount() const {int n=0;for(auto& x:props)n+=x.type>=0;return n;}
 };

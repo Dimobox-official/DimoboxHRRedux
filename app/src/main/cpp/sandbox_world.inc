@@ -72,22 +72,32 @@ void Sandbox::close(App& a){
     if(emptyVao)glDeleteVertexArrays(1,&emptyVao);
     *this=Sandbox{};
 }
+#include "sandbox_climate.inc"
 void Sandbox::weather(App& a){
     auto& level=*a.level;
     AreaLight z;
     z.sunDir[0]=.46f;z.sunDir[1]=-.53f;z.sunDir[2]=.71f;
-    const float daylight[3]={1.f,.92f,.78f}, fill[3]={.40f,.48f,.57f}, moon[3]={.16f,.29f,.53f};
+    if(night){
+        z.sunDir[0]=cosf(moonYaw)*.94f;z.sunDir[1]=sinf(moonYaw)*.94f;z.sunDir[2]=.341f;
+    }
+    const float daylight[3]={1.f,.92f,.78f}, fill[3]={.40f,.48f,.57f}, moonlight[3]={.24f,.36f,.56f};
+    const float sunK=storm?.30f:rain?.5f:snow?.62f:1.f;
     for(int k=0;k<3;k++){
-        z.sun[k]=night?moon[k]:daylight[k]*(rain?.50f:1.f);
+        float bounce=flash*(.42f+.08f*k);
+        z.sun[k]=(night?moonlight[k]*(moon?.87f:.28f):daylight[k]*sunK)+bounce;
         z.sun2[k]=z.sun[k]*.18f;
-        z.ambient[k]=night?moon[k]*.58f:fill[k]*(rain?.85f:1.f);
+        z.ambient[k]=(night?moonlight[k]*.58f:fill[k]*(storm?.68f:rain?.85f:snow?1.18f:1.f))+bounce*.52f;
         z.glowTint[k]=1;
     }
     z.glowThr=.84f;z.glowStr=1.15f;z.gamma=1;z.vignette=false;
     level.setArea(z);
-    const float morning[]={.55f,.71f,.82f},evening[]={.04f,.084f,.16f};
-    level.setFog(night?evening:morning,rain?.004f:.00135f,.83f);
-    if(a.game.rainEnabled()!=rain){a.game.setRain(rain,std::max(64.f,level.bmax[2]+2.f),.78f);a.rainSampled=false;}
+    const float day[]={.55f,.71f,.82f},evening[]={.037f,.075f,.15f},overcast[]={.32f,.415f,.51f},winter[]={.77f,.83f,.88f};
+    const float* tint=night?evening:snow?winter:rain?overcast:day;
+    float fog[3];for(int i=0;i<3;i++)fog[i]=tint[i]+flash*.19f;
+    level.setFog(fog,mist?.024f:snow?.008f:storm?.006f:rain?.004f:.00135f,mist?.97f:.83f);
+    int mode=storm?3:snow?2:rain?1:0;
+    if(a.game.weatherMode()!=mode)a.rainSampled=false;
+    a.game.setSandboxWeather(mode,std::max(64.f,level.bmax[2]+2.f),precipitation==0?.55f:precipitation==1?1.f:1.4f);
 }
 void Sandbox::choose(App& a,int id){
     auto& g=a.game;
@@ -211,16 +221,25 @@ void Sandbox::interact(App& a){
     for(auto& d:dir)d/=std::max(.01f,len);
     if(a.level->col.rayStatic(a.cam,dir,len,t)){message(a,"Проход закрыт");return;}
     ride=id;rideYaw=p.yaw;wasThird=third;third=true;speed=0;p.fixed=false;
+    a.fly=false;orbit=false;memset(p.v,0,12);p.yawRate=p.steer=0;
     a.level->col.enableBox(p.box,false);
     memcpy(a.player.pos,p.p,12);memset(a.player.vel,0,12);a.yaw=p.yaw;a.pitch=-.15f;
     message(a,"WASD  /  Управление      E  /  Выйти");
 }
 void Sandbox::drive(App& a,float* wish,float sx,float sy,float dt){
-    const float goal=sy<0?-sy*17.f:-sy*7.f;
-    speed+=std::clamp(goal-speed,-dt*13.f,dt*(fabsf(sy)<.1f?10.f:7.f));
-    rideYaw-=sx*dt*(speed<0?-1.f:1.f)*std::min(1.7f,.45f+fabsf(speed)*.17f);
-    if(!a.game.vr)a.yaw+=atan2f(sinf(rideYaw-a.yaw),cosf(rideYaw-a.yaw))*std::min(dt*3.4f,1.f);
-    auto& mesh=models[props[ride].type];
+    auto& p=props[ride];
+    auto& mesh=models[p.type];
+    const bool boat=p.type==Boat;
+    const float goal=-sy*(sy<0?(boat?16.f:p.type==Jeep?14.f:17.f):6.f);
+    const float accel=speed*goal<0?14.f:fabsf(sy)<.08f?(boat?4.f:8.f):boat?6.f:8.f;
+    speed+=std::clamp(goal-speed,-dt*accel,dt*accel);
+    p.steer+=std::clamp(-sx*.49f-p.steer,-dt*2.7f,dt*2.7f);
+    const float rate=boat?1.20f:1.68f;
+    rideYaw+=(p.steer/.49f)*dt*std::clamp(speed*(boat?.19f:.32f),-rate,rate);
+    if(!a.game.vr){
+        float error=atan2f(sinf(rideYaw-a.yaw),cosf(rideYaw-a.yaw));
+        a.yaw+=error*(1.f-expf(-dt*(third?5.8f:9.f)));
+    }
     float dir[3]={cosf(rideYaw),sinf(rideYaw),0};
     for(int i=-1;i<=1;i++){
         float o[]={a.player.pos[0]+i*dir[1]*mesh.hi[0]*.85f,a.player.pos[1]-i*dir[0]*mesh.hi[0]*.85f,a.player.pos[2]+.76f};
@@ -246,7 +265,12 @@ void Sandbox::tick(App& a,const float* pos,const float* aim,bool fire,float dt){
     fire=fire&&!lockFire&&ride<0;
     beam=false;
     if(ride>=0){
-        auto& v=props[ride];memcpy(v.p,a.player.pos,12);v.yaw=rideYaw;
+        auto& v=props[ride];
+        if(v.type==Jeep){
+            const float distance=(a.player.pos[0]-v.p[0])*cosf(rideYaw)+(a.player.pos[1]-v.p[1])*sinf(rideYaw);
+            v.spin=remainderf(v.spin-distance/.425f,6.2831853f);
+        }
+        memcpy(v.p,a.player.pos,12);v.yaw=rideYaw;
     }
     if((item==Phys||item==Tool)&&fire&&!prevFire){
         float hit;
@@ -270,12 +294,21 @@ void Sandbox::tick(App& a,const float* pos,const float* aim,bool fire,float dt){
 }
 #include "sandbox_physics.inc"
 void Sandbox::camera(App& a,const float* fwd){
-    if(!active||!third||a.fly)return;
-    const float r=ride>=0?6.6f:3.35f;
+    if(!active)return;
+    if(!third){
+        if(ride>=0&&!a.game.vr&&props[ride].type==Jeep&&!models[Jeep].local){
+            const auto& v=props[ride];
+            a.cam[0]=v.p[0]-.39f*sinf(v.yaw)-.05f*cosf(v.yaw);
+            a.cam[1]=v.p[1]+.39f*cosf(v.yaw)-.05f*sinf(v.yaw);
+            a.cam[2]=v.p[2]+1.48f;
+        }
+        return;
+    }
+    const float r=ride>=0?6.6f:a.fly?2.75f:3.35f;
     const float back[]={-fwd[0],-fwd[1],-fwd[2]};
-    a.cam[2]+=(ride>=0?1.14f:.40f);
+    a.cam[2]+=ride>=0?.56f:a.fly?1.02f-Player::eye:.40f;
     float len=r;
-    for(int i=-1;i<=1;i++){
+    for(int i=-1;!a.fly&&i<=1;i++){
         float from[]={a.cam[0]+.20f*i*fwd[1],a.cam[1]-.20f*i*fwd[0],a.cam[2]},hit;
         if(a.level->col.raycast(from,back,r,hit))len=std::min(len,std::max(0.f,hit-.24f));
     }

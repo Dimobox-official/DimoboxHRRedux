@@ -2401,15 +2401,22 @@ void Game::initProjMeshes(const Archives& A, Level& lvl) {
     LOGI("proj meshes: rocket %zu, frag %zu, sticky %zu", projPool[0].size(), projPool[1].size(), projPool[2].size());
 }
 
+#include "sandbox_weather.inc"
+
 float Game::rainGround(const Level& lvl, float x, float y) {
     const float scale = rainFine ? 2.f : 1.f;
     const int ix = (int)floorf(x * scale), iy = (int)floorf(y * scale);
     const uint64_t k = ((uint64_t)(uint32_t)ix << 32) | (uint32_t)iy;
     auto it = rainMap.find(k);
     if (it != rainMap.end()) return it->second;
-    float o[3] = {(ix + 0.5f) / scale, (iy + 0.5f) / scale, rainTop}, d[3] = {0, 0, -1}, t = 200.f;
-    float gz = lvl.col.raycast(o, d, 200.f, t) ? rainTop - t : -1e9f;
-    if (rainMap.size() > 60000) rainMap.clear();
+    float o[3] = {(ix + 0.5f) / scale, (iy + 0.5f) / scale, rainTop}, d[3] = {0, 0, -1};
+    // Imported maps can exceed 200 m in height. Never cache movable sandbox
+    // props as permanent roofs when a player carries them through the rain.
+    const float limit = sbWeather ? std::max(200.f, rainTop - lvl.bmin[2] + 1.f) : 200.f;
+    float t = limit;
+    bool hit = sbWeather ? lvl.col.rayStatic(o, d, limit, t) : lvl.col.raycast(o, d, limit, t);
+    float gz = hit ? rainTop - t : -1e9f;
+    if (rainMap.size() > (sbWeather ? 8192u : 60000u)) rainMap.clear();
     rainMap[k] = gz;
     return gz;
 }
@@ -2432,6 +2439,7 @@ bool Game::rainExposed(const Level& lvl, const float* cam) {
 
 void Game::updateRain(const Level& lvl, const float* eye, float dt) {
     if (!rainOn) return;
+    if (sbWeather) { updateSandboxWeather(lvl, eye, dt); return; }
     if (!rainTex && arch) { rainTex = loadTex(*arch, "rain_1x16"); splashTex = loadTex(*arch, "rain_splash"); }
     if (rainFine != fxHigh) { rainFine = fxHigh; rainMap.clear(); }
     const size_t want = (size_t)((fxHigh ? 320 : 165) * std::min(3.f, std::max(0.f, rainK)));
@@ -2588,6 +2596,7 @@ void Game::fxQuad(const float* c, const float* ax, const float* ay, GLuint tex, 
 }
 
 void Game::drawWorldFx(const float* VP, const float* cam, const float* R, const float* U) {
+    sbDrawn = 0;
     if (!fxProg || (projs.empty() && tracers.empty() && parts.empty() && decals.empty() && eshots.empty() && !wld && arcs.empty() && empWaves.empty() && !rainOn)) return;
     glUseProgram(fxProg);
     glUniformMatrix4fv(fxMVP, 1, GL_FALSE, VP);
@@ -2603,7 +2612,8 @@ void Game::drawWorldFx(const float* VP, const float* cam, const float* R, const 
         fxQuad(d.pos, d.ax, d.ay, ptex[d.tex], d.col, d.col, d.col, 1.f);
     }
     glDisable(GL_POLYGON_OFFSET_FILL);
-    drawRain(cam);
+    if (sbWeather) drawSandboxWeather(VP, cam, R, U);
+    else drawRain(cam);
     // частицы: сначала дым/крошка (прозрачность), затем огонь и искры (сложение)
     static const int grid[] = {1, 2, 3, 2, 1, 5, 1, 6, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 4, 1, 1, 1, 2, 1, 2};
     for (int pass = 0; pass < 2; pass++) {
@@ -4147,6 +4157,9 @@ void Game::drawWeapon(const Archives& A, float aspect, const float* eye, const f
 void Game::destroy() {
     stopTerminalAudio();
     cmusic.stop();
+    setRain(false, 30.f, 1.f);
+    for (GLuint t : {rainTex, splashTex, weatherAtlas}) if (t) glDeleteTextures(1, &t);
+    rainTex = splashTex = weatherAtlas = 0;
     if (arcCore) { glDeleteTextures(1, &arcCore); arcCore = 0; }
     for (GLuint& t : fxTex) if (t) { glDeleteTextures(1, &t); t = 0; }
     for (GLuint& t : wfxTex) if (t) { glDeleteTextures(1, &t); t = 0; }
