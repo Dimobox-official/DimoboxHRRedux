@@ -7,6 +7,8 @@
 extern "C" int __android_log_print(int, const char*, const char*, ...) { return 0; }
 void Level::moveInstance(int, const float*) { assert(false); }
 void Level::unmerge(int) { assert(false); }
+void Level::playWagon(int, const std::string&) { assert(false); }
+void Level::stepWagons(float) { assert(false); }
 
 int main() {
     World w;

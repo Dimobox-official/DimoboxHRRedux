@@ -231,6 +231,7 @@ bool LocalView::loadMotion(const Archives& A,const std::string& path){
 void LocalView::play(const char* next){
     previousPose=pose;
     action=next && clips.count(next) ? next : "idle";
+    actionRate=1.f;
     elapsed=0.f;
 }
 
@@ -239,7 +240,7 @@ void LocalView::animate(){
     auto it=clips.find(action);
     if(it==clips.end()) return;
     const float framesPerSec=it->second.fps;
-    float frame=std::max(0.f,elapsed*framesPerSec);
+    float frame=std::max(0.f,elapsed*framesPerSec*actionRate);
     if(action!="idle" && frame>=std::max(1,it->second.frames-1)){
         play("idle");
         it=clips.find(action);
@@ -378,15 +379,28 @@ void LocalView::trigger(Mixer* mixer) {
     play("fire");
     cue(mixer,fireSound);
 }
-void LocalView::reload(Mixer* mixer) {
-    if (!active() || action=="reload" || !clips.count("reload")) return;
-    play("reload");
+float LocalView::reloadLength() const {
+    const auto it=clips.find("reload");
+    return it!=clips.end()?(it->second.frames-1)/it->second.fps:0.f;
+}
+void LocalView::reload(Mixer* mixer,float seconds) {
+    if (!active()) return;
+    const float duration=reloadLength();
+    play(duration>0?"reload":"draw");
+    if(duration>0 && seconds>.01f)actionRate=duration/seconds;
     cue(mixer,reloadSound);
 }
-void LocalView::deselect(Mixer* mixer) {
+void LocalView::cancelReload(Mixer* mixer) {
+    if(action!="reload")return;
+    play("idle");silence(mixer);
+}
+void LocalView::silence(Mixer* mixer) {
     // Voice pointers are borrowed by the mixer. Stop them synchronously before
     // freeing PCM buffers even when switching directly from one item to another.
     for (auto& v:voices) { if (v>0 && mixer) mixer->stopVoice(v,0.f); v=0; }
+}
+void LocalView::deselect(Mixer* mixer) {
+    silence(mixer);
     ring=0; selected.clear(); fireSound={}; reloadSound={};
     releaseMesh();
     track=false; motion=phase=kick=clock=lagX=lagY=0;

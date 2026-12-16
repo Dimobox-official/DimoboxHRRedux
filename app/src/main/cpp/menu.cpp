@@ -550,14 +550,14 @@ int Menu::savedLevel() const {
 }
 
 void Menu::buildPages() {
-    const bool canResume = !pages.empty() && !pages[0].items.empty() && pages[0].items[0].enabled;
+    const bool canResume = resumeLive || savedLevel()>=0;
     pages.clear();
     bool en = flags.lang == 1;
     // 0 — главное (как в оригинале: недоступные пункты полупрозрачные)
     Page m;
     m.items = {{str("UI_menu_resume_game", en ? "Resume game" : "Продолжить игру"), 1, false}, {str("UI_menu_new_game", en ? "New game" : "Новая игра"), 2},
                {T("Читы", "Cheats"), 56, true, true}, {str("UI_menu_options", en ? "Options" : "Настройка"), 4, true, true},
-               {str("UI_menu_extras", en ? "Extras" : "Дополнительно"), 5, true, true}, {T("Каналы dimobox", "dimobox channels"), 8},
+               {str("UI_menu_extras", en ? "Extras" : "Дополнительно"), 5}, {T("Каналы dimobox", "dimobox channels"), 8},
                {str("UI_menu_exit", en ? "Exit game" : "Выход из игры"), 6}};
     m.sub = str("UI_menu_local_profile", en ? "Local profile" : "Локальный профиль") + ": dimobox";
     m.items[0].enabled = canResume;
@@ -569,6 +569,7 @@ void Menu::buildPages() {
         std::string id=hr::chapterId(levels[i]);
         std::string caption=str("levelname_"+id, str("RP_"+id,id.c_str()).c_str());
         if(id=="gm_construct") caption=T("Песочница  /  gm_construct","Sandbox  /  gm_construct");
+        if(id=="gm_flatgrass") caption=T("Песочница  /  gm_flatgrass","Sandbox  /  gm_flatgrass");
         if(id=="dm_sandbox") caption=T("Песочница  /  Полигон","Sandbox  /  Proving ground");
         const size_t n=caption.find_first_not_of("IVX");
         if(n!=std::string::npos && n>0 && (caption[n]=='.' || caption[n]==' ')) {
@@ -815,7 +816,8 @@ void Menu::play(const std::string& name, bool loop) {
 
 void Menu::enter(bool canResume) {
     finishSlider(); pageAge=0;
-    if (!pages.empty() && !pages[0].items.empty()) pages[0].items[0].enabled = canResume;
+    resumeLive=canResume;
+    if (!pages.empty() && !pages[0].items.empty()) pages[0].items[0].enabled = canResume||savedLevel()>=0;
     phase = Startup; page = 0; nextPage = -1; winAlpha = 0; hot = -1; pending = MenuAction();
     play("menu_machine_startup", false);
     if (mix && !ambVoice && sAmbient.ok()) ambVoice = mix->play(sAmbient.pick(), 0.45f, 0, true);
@@ -881,7 +883,13 @@ void Menu::activate(int id) {
     else if (id == 4) to = 2;
     else if (id == 5) to = 3;
     else if (id == 6) pending.type = MenuAction::Exit;
-    else if (id == 1) pending.type = MenuAction::Resume;
+    else if (id == 1) {
+        if(resumeLive)pending.type=MenuAction::Resume;
+        else if(savedLevel()>=0){
+            pending.type=MenuAction::StartLevel;
+            pending.level=savedLevel();pending.fromCheckpoint=true;
+        }else return;
+    }
     else if (id == 8) to = 5;
     else if (id == 9) to = 6;
     else if (id == 56) to = 14;
@@ -947,7 +955,7 @@ void Menu::activate(int id) {
         return;
     }
     if (to < 0 && pending.type == MenuAction::None) return;
-    if (screenPanel && to>=0 && pending.type==MenuAction::None) { switchOverlay(to); return; }
+    if (screenPanel && to>0 && pending.type==MenuAction::None) { switchOverlay(to); return; }
     nextPage = to;
     static const char* SMALL[3] = {"C_small_plate", "D_small_plate", "F_small"};
     static const char* LARGE[3] = {"C_large_platte", "E_large_platte", "A_large_platte"};
@@ -1127,7 +1135,9 @@ int Menu::pick(const float* o, const float* d, bool click, float* hitP) {
 #include "menu_overlay.inc"
 
 void Menu::draw(int W, int H, const float* vrVP, const float* vrEye) {
-    screenPanel=!vrVP && !head && !panelFailed;
+    // Keep the animated main plate and its projected hit boxes on desktop and
+    // touch screens. Dense lists and video controls still need the wider panel.
+    screenPanel=!vrVP && !head && !panelFailed && (page!=0||!machineOk||!hud||(attWin<0&&phase!=Startup));
     glViewport(0, 0, vpW > 0 ? vpW : W, H);
     glClearColor(0.14f, 0.16f, 0.16f, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);

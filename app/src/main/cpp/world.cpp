@@ -445,6 +445,7 @@ void World::setVisible(int e, bool v) {
     const bool field = E.kind==Ent::Barrier || E.fieldRay();
     const bool show = v && !E.destroyed && (!field || (E.active && E.lostPowerFrom<0));
     if (lvl && E.inst >= 0) lvl->setHidden(E.inst, !show);
+    if (E.phys>=0 && physCall) physCall(E.phys,"SetVisible",show?1.f:0.f);
     if (lvl && field) lvl->col.enableBox(E.box,show);
 }
 

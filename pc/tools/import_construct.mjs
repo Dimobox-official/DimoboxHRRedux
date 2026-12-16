@@ -9,7 +9,8 @@ import {openVpk,rgbaDds,vtfToDds} from './source_pack.mjs'
 import {readModel} from './source_models.mjs'
 
 const MB=1024**2,metre=.0254
-const guard=(ok,msg)=>{if(!ok)throw Error('gm_construct: '+msg)}
+const guard=(ok,msg)=>{if(!ok)throw Error('Source BSP: '+msg)}
+const maps=new Set(['gm_construct','gm_flatgrass'])
 function range(b,offset,n){
   guard(offset>=0&&n>=0&&offset+n<=b.length,'truncated data')
   return b.subarray(offset,offset+n)
@@ -74,7 +75,7 @@ function pakFiles(pak) {
 }
 
 function materialFactory(mesh,read,report) {
-  const cache=new Map(),layers=new Map()
+  const cache=new Map(),layers=new Map(),details=new Map()
   function shader(name,depth=0){
     if(depth>6)return {}
     const vm=read('materials/'+matKey(name)+'.vmt')
@@ -100,11 +101,13 @@ function materialFactory(mesh,read,report) {
     const water=opts.kind==='water'||/water_13/.test(name)
     const k=JSON.stringify([base,opts.$bumpmap,opts.$alphatest,opts.$translucent,outdoor,solid,water,opts.kind])
     if(layers.has(k))return layers.get(k)
-    const label=name.match(/glass|metal|wood|grass|brick|concrete/)?.[0]||'wall'
-    const id='dmgm_'+label+(outdoor?'_pav_':'_')+layers.size
+    const label=base.match(/glass|metal|wood|grass|brick|concrete/)?.[0]||'wall'
+    // Both maps may be mounted at once. Texture lookups also use the bare
+    // filename, so their material and texture names must never collide.
+    const id=(mesh.id==='gm_flatgrass'?'dmfg_':'dmgm_')+label+(outdoor?'_pav_':'_')+layers.size
     const params={}
     if(!solid)params.PhysicsCollisionGroup=0
-    if(opts.$alphatest==='1')params.CustomParams='USE_ALPHA_TEST'
+    if(opts.$alphatest==='1'||(name==='gm_construct/citycard01'&&opts.$vertexalpha==='1'))params.CustomParams='USE_ALPHA_TEST'
     if(opts.$translucent==='1')params.Name='translucent'
     if(opts.kind==='unlitgeneric')params.Lighting=0
     let d=vtf(base,1024),normal=vtf(water?opts.$normalmap:opts.$bumpmap,512)
@@ -127,6 +130,20 @@ function materialFactory(mesh,read,report) {
       d=rgbaDds(1,1,[164,167,168,255])
     }else report.diffuse++
     if(normal)report.normals++
+    if(mesh.id==='gm_flatgrass'&&solid&&opts.$detail){
+      const scale=Number(opts.$detailscale||1)
+      const detail=matKey(opts.$detail)
+      if(!details.has(detail)){
+        const dd=vtf(detail,256)
+        const key='dmfg_detail_'+details.size
+        if(dd)mesh.files.set(mesh.dir+'textures/'+key+'.dds',dd)
+        details.set(detail,dd?key:null)
+      }
+      if(details.get(detail)&&scale>0&&scale<256){
+        params.Detail=details.get(detail)
+        params.DetailNormalUVScaleScroll='('+scale+','+scale+',0,0)'
+      }
+    }
     mesh.material(id,d,params,normal)
     layers.set(k,id)
     return id
@@ -148,7 +165,7 @@ function materialFactory(mesh,read,report) {
 
 // Rebuild the true displacement grid and alternating triangle diagonals. Grid
 // rows follow corner 0 -> 1. Columns follow 0 -> 3 after anchoring startPosition.
-function displaced(mesh,mat,points,project,normal,di,verts,toWorld) {
+function displaced(mesh,mat,points,project,normal,di,verts,toWorld,axes,hole) {
   const start=vec(di,0),first=di.readInt32LE(12),power=di.readUInt32LE(20)
   guard(points.length===4&&power>=2&&power<=4&&first>=0,'displacement grid')
   const i=points.map(p=>Math.hypot(...sub(start,p))).reduce((best,v,i,arr)=>v<arr[best]?i:best,0)
@@ -173,8 +190,39 @@ function displaced(mesh,mat,points,project,normal,di,verts,toWorld) {
     if((x+y)&1){addTri(k,k+1,k+n);addTri(k+n,k+1,k+n+1)}
     else {addTri(k,k+1,k+n+1);addTri(k,k+n+1,k+n)}
   }
-  for(let j=0;j<2;j++)if(tr[j].length)
-    mesh.surface(j?mat.secondary:mat.primary,grid,uv,normal,tr[j],normals.map(unit))
+  // Source draws the 3D sky behind the level. With a single depth buffer
+  // flatgrass's lower miniature terrain would overlap the real field. Cut
+  // the playable rectangle out of the distant terrain, keeping border UVs.
+  function outside(indices) {
+    const result=[]
+    for(let i=0;i<indices.length;i+=3){
+      let poly=indices.slice(i,i+3)
+      for(const [axis,bound,sign] of hole){
+        if(poly.length<3)break
+        const inner=[],outer=[]
+        let last=poly.at(-1),d0=sign*(grid[last][axis]-bound)
+        for(const v of poly){
+          const d=sign*(grid[v][axis]-bound)
+          if(d*d0<0){
+            const t=d0/(d0-d),q=grid.length
+            grid.push(mix(grid[last],grid[v],t));uv.push(mix(uv[last],uv[v],t))
+            normals.push(mix(normals[last],normals[v],t))
+            inner.push(q);outer.push(q)
+          }
+          if(d<=0)inner.push(v)
+          if(d>=0)outer.push(v)
+          last=v;d0=d
+        }
+        for(let k=2;k<outer.length;k++)result.push(outer[0],outer[k-1],outer[k])
+        poly=inner
+      }
+    }
+    return result
+  }
+  for(let j=0;j<2;j++)if(tr[j].length){
+    const indices=hole?outside(tr[j]):tr[j]
+    if(indices.length)mesh.surface(j?mat.secondary:mat.primary,grid,uv,normal,indices,normals.map(unit),axes)
+  }
 }
 
 function staticProps(b,game,mesh,read,sky,report){
@@ -213,7 +261,7 @@ function staticProps(b,game,mesh,read,sky,report){
             const size=data.readUInt32LE(t),len=data.readUInt32LE(t+4)
             const vertices=range(data,t+8,size*32),diffuse=range(data,t+8+size*32,len)
             t+=8+size*32+len
-            const id='dmgmp_'+cache.size+'_'+j,params={}
+            const id=(mesh.id==='gm_flatgrass'?'dmfgp_':'dmgmp_')+cache.size+'_'+j,params={}
             if(bg||!props[p+30])params.PhysicsCollisionGroup=0
             if(name.includes('foliage'))params.CustomParams='USE_ALPHA_TEST'
             mesh.material(id,len?diffuse:rgbaDds(1,1,[175,180,185,255]),params)
@@ -241,11 +289,11 @@ function staticProps(b,game,mesh,read,sky,report){
   }
 }
 
-// The Source sky camera is stored in a second, miniature world above the
-// playable one. Project this geometry back around the origin at its authored
-// scale. It must not be used by movement or collision queries.
-export function importConstruct(b,packs=[]) {
-  const mesh=new SandboxMesh('gm_construct')
+// The Source sky camera is inside a miniature world above gm_construct
+// and below gm_flatgrass. Project it at authored scale without collision.
+export function importConstruct(b,packs=[],map='gm_construct') {
+  guard(maps.has(map),'expected gm_construct or gm_flatgrass')
+  const mesh=new SandboxMesh(map)
   const report={faces:0,props:0,displacements:0,diffuse:0,normals:0,missing:new Set(),warnings:new Set()}
   const lump=lumpReader(b),pak=pakFiles(lump(40))
   function read(name) {
@@ -264,11 +312,16 @@ export function importConstruct(b,packs=[]) {
   const camera=entities.find(e=>e.classname==='sky_camera')
   const skyPos=xyz(camera?.origin),scale=Number(camera?.scale||16)
   guard(scale>=1&&scale<=64,'invalid sky scale')
-  const top=xyz(entities.find(e=>e.classname==='worldspawn')?.world_maxs)[2]
+  const world=entities.find(e=>e.classname==='worldspawn')
+  const lo=xyz(world?.world_mins),hi=xyz(world?.world_maxs)
+  const below=skyPos[2]<lo[2]
+  const cut=(skyPos[2]+(below?lo[2]:hi[2]))/2
   const sky={
-    test:p=>!!camera&&p[2]>(skyPos[2]+top)/2,
+    test:p=>!!camera&&(below?p[2]<cut:p[2]>cut),
     convert:p=>mul(sub(p,skyPos),scale*metre)
   }
+  const field=map==='gm_flatgrass'?[[0,lo[0]*metre,-1],[0,hi[0]*metre,1],
+    [1,lo[1]*metre,-1],[1,hi[1]*metre,1]]:null
   const planes=lump(1,20),tex=lump(2,32),vertices=lump(3,12),info=lump(6,72)
   const faces=lump(7,56).length?lump(7,56):lump(58,56)
   const edges=lump(12,4),surface=lump(13,4),models=lump(14,48)
@@ -304,13 +357,17 @@ export function importConstruct(b,packs=[]) {
       const uv0=vec(info,t),uv1=vec(info,t+16),u0=float(info,t+12),v0=float(info,t+28)
       const project=p=>[
         ((dot(uv0,p)+u0)/w-.5)*layer.scale[0]+.5,((dot(uv1,p)+v0)/h-.5)*layer.scale[1]+.5]
-      const normal=mul(vec(planes,20*faces.readUInt16LE(f)),faces[f+2]?-1:1)
+      // VBSP stores both orientations of each plane. A side=1 face which
+      // references the odd plane already has the reversed normal.
+      const plane=faces.readUInt16LE(f)
+      const normal=mul(vec(planes,20*plane),faces[f+2]=== (plane&1)?1:-1)
+      const axes=[uv0,uv1]
       const transform=p=>bg?sky.convert(p):mul(add(p,origin),metre)
       const grid=faces.readInt16LE(f+12)
       if(grid>=0){
-        displaced(mesh,layer,points,project,normal,range(disp,grid*176,176),dv,transform)
+        displaced(mesh,layer,points,project,normal,range(disp,grid*176,176),dv,transform,axes,bg?field:null)
         report.displacements++
-      }else mesh.surface(layer.primary,points.map(transform),points.map(project),normal)
+      }else mesh.surface(layer.primary,points.map(transform),points.map(project),normal,null,null,axes)
       report.faces++
     }
   }
@@ -322,15 +379,15 @@ export function importConstruct(b,packs=[]) {
 }
 
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
-  const [base,destination]=process.argv.slice(2)
-  guard(base&&destination,'node pc/tools/import_construct.mjs <GarrysMod> <folder with pc_arch_*.bin>')
-  const root=resolve(base),file=join(root,'garrysmod','maps','gm_construct.bsp')
+  const [base,destination,map='gm_construct']=process.argv.slice(2)
+  guard(base&&destination&&maps.has(map),'node pc/tools/import_construct.mjs <GarrysMod> <folder with pc_arch_*.bin> [gm_construct|gm_flatgrass]')
+  const root=resolve(base),file=join(root,'garrysmod','maps',map+'.bsp')
   guard(statSync(file).size<=256*MB,'map too large')
   const packs=['garrysmod/garrysmod','sourceengine/content_hl2','sourceengine/hl2_misc',
                'sourceengine/hl2_textures','sourceengine/content_cstrike','garrysmod/fallbacks']
     .map(p=>join(root,p+'_dir.vpk')).filter(existsSync).map(openVpk)
-  const {archive,report}=importConstruct(readFileSync(file),packs)
-  const out=join(destination,'pc_arch_dimobox_gm_construct.bin')
+  const {archive,report}=importConstruct(readFileSync(file),packs,map)
+  const out=join(destination,'pc_arch_dimobox_'+map+'.bin')
   writeFileSync(out,archive,{flag:'wx'})
   console.log(JSON.stringify(report,null,2))
   console.log('Local map:',out,archive.length,'bytes')

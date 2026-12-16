@@ -10,6 +10,8 @@
 extern "C" int __android_log_print(int, const char*, const char*, ...) { return 0; }
 void Level::moveInstance(int, const float*) { assert(false); }
 void Level::unmerge(int) { assert(false); }
+void Level::playWagon(int, const std::string&) { assert(false); }
+void Level::stepWagons(float) { assert(false); }
 
 static constexpr float quarter = 1.570796327f;
 static bool near(float a, float b, float eps = .002f) { return std::abs(a-b) < eps; }

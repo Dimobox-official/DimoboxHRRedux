@@ -152,7 +152,7 @@ void Sandbox::action(App& a,int i){
             }
             message(a,placed?"Предмет добавлен":"Нет места или запас исчерпан");
         }
-        if(i==6){g.health=g.maxHealth();g.armor=g.maxArmor();g.ep1=g.ep1Max;g.ep2=g.ep2Max;message(a,"Запасы пополнены");}
+        if(i==6){g.health=g.maxHealth();g.armor=g.maxArmor();g.ep1=g.ep1Max;g.ep2=g.ep2Max;g.refillAvatarAmmo();message(a,"Запасы пополнены");}
         if(i==7&&ride<0){memcpy(a.player.pos,spawn,12);memset(a.player.vel,0,12);a.fly=false;}
         if(i==8)g.reloadAvatarItem();
     }
@@ -162,7 +162,7 @@ void Sandbox::action(App& a,int i){
 static int sbButton(int w,int h,float x,float y){
     if(y<.052f*h||y>.148f*h)return -1;
     const float u=(x-.322f*h)/(.145f*h);
-    if(u<0||u>=3||x>w*.66f)return -1;
+    if(u<0||u>=4||x>w*.73f)return -1;
     return int(u);
 }
 void Sandbox::drawMenu(App& a,int w,int h,bool vr){
@@ -172,7 +172,23 @@ void Sandbox::drawMenu(App& a,int w,int h,bool vr){
     if(!open){
         const float x=.322f*H,y=.052f*H;
         for(int i=0;i<3;i++)sbRect(a,x+i*.145f*H,y,.138f*H,.096f*H,i==0?0x0d4f5c:0x10232e,.84f);
+        const bool loading=a.game.avatarReloading();
+        const auto ammo=loading?std::to_string(a.game.ammo())+" / "+std::to_string(a.game.avatarReserve()):a.game.avatarAmmoText(a.menu.flags.lang==1);
+        const float ax=x+.435f*H;
+        if(!ammo.empty()){
+            sbRect(a,ax,y,.24f*H,.096f*H,0x0b2431,.9f);
+            sbRect(a,ax,y+.091f*H,.24f*H*std::clamp(loading?a.game.reloadFrac():a.game.ammoFrac(),0.f,1.f),.005f*H,loading?orange:cyan);
+        }
         const char* names[]={"СПАВН",third?"1 ЛИЦО":"3 ЛИЦО",ride>=0?"ВЫЙТИ":held>=0?"СТОП":"ВХОД"};
+        if(!ammo.empty()){
+            sbText(a,w,h,ammo,ax+.12f*H,.085f*H,.039f*H,.221f*H,a.game.avatarReloading()?orange:white,1);
+            std::string label=a.menu.flags.lang==1?"RELOAD":"ПЕРЕЗАРЯДКА";
+            if(loading)label+="  "+std::to_string(int(100.f*a.game.reloadFrac()))+"%";
+#ifdef HR_PC
+            else label="R   "+label;
+#endif
+            sbText(a,w,h,label,ax+.12f*H,.123f*H,.023f*H,.225f*H,loading?orange:cyan,1);
+        }
         for(int i=0;i<3;++i)sbText(a,w,h,names[i],x+(.069f+.145f*i)*H,.1f*H,.027f*H,.121f*H,i?white:cyan,1);
         std::string status=a.time<noticeTo?notice:ride>=0?std::to_string(int(fabsf(speed)*3.6f))+" км/ч":held>=0?"E   Закрепить    /    Колесо   Расстояние":item==Phys?"Физган   /   Удерживайте огонь":item==Tool?"Тулган   /   Удалить объект":"";
         if(!status.empty())sbText(a,w,h,status,w*.5f,H*.884f,H*.032f,w*.52f,cyan,1);

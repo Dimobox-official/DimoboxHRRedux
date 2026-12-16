@@ -10,9 +10,10 @@ public:
     void addTriangle(const float* a, const float* b, const float* c);
     void build();   // раскладывает треугольники по сетке
     // луч вниз из точки (x,y,zTop) — высота ближайшей опоры не ниже zMin; false — опоры нет
-    bool groundBelow(float x, float y, float zTop, float zMin, float& zHit, float& nz) const;
+    bool groundBelow(float x, float y, float zTop, float zMin, float& zHit, float& nz,
+                     int ignoreBox = -1, int* support = nullptr) const;
     // выталкивает сферу из геометрии; возвращает true, если было касание. nrm — средняя нормаль выталкивания
-    bool pushSphere(float* c, float r, float* nrm) const;
+    bool pushSphere(float* c, float r, float* nrm, int ignoreBox = -1) const;
     // луч o + d*t (d — единичный), t в [0, maxT]; true — попадание, t — расстояние
     bool raycast(const float* o, const float* d, float maxT, float& t) const;
     mutable float hitN[3] = {0, 0, 1};   // нормаль треугольника последнего попадания raycast (к лучу)
@@ -38,6 +39,7 @@ public:
     void enableBox(int id, bool on) { if (id >= 0 && id < (int)boxes.size()) boxes[id].on = on; }
     bool boxShaped(int id) const { return id >= 0 && id < (int)boxes.size() && !boxes[id].lt.empty(); }   // по форме модели, а не габарит
     bool boxOn(int id) const { return id >= 0 && id < (int)boxes.size() && boxes[id].on; }
+    unsigned boxRevision(int id) const { return boxOn(id)?boxes[id].revision:0; }
     mutable int lastBox = -1, lastOwner = -1;   // lastOwner — группа треугольника последнего попадания rayTris
     int boxUnder(float x, float y, float zTop, float zMin) const;   // коробка-опора под точкой (-1 — нет)
     void boxExt(int id, float* e, float* zax) const { if (id >= 0 && id < (int)boxes.size()) for (int k = 0; k < 3; k++) { e[k] = boxes[id].e[k]; zax[k] = boxes[id].ax[2][k]; } }
@@ -56,11 +58,32 @@ private:
     int nx = 0, ny = 0;
     void cellRange(float x0, float y0, float x1, float y1, int& cx0, int& cy0, int& cx1, int& cy1) const;
     mutable std::vector<uint32_t> stamp; mutable uint32_t stampId = 0;
-    struct Box { float c[3], ax[3][3], e[3], lc[3], le[3]; bool on = true; std::vector<float> lt, wt; };   // lt/wt — треугольники модели (локально/в мире): коробка тогда только габарит
+    struct Box {
+        float c[3], ax[3][3], e[3], lc[3], le[3], extent[3];
+        unsigned revision=0;
+        bool on = true;
+        std::vector<float> lt, wt; // local/world collision geometry
+        bool nearXY(float x,float y,float margin=0) const {
+            return (x-c[0])<=extent[0]+margin && (c[0]-x)<=extent[0]+margin &&
+                   (y-c[1])<=extent[1]+margin && (c[1]-y)<=extent[1]+margin;
+        }
+    };
     std::vector<Box> boxes;
     bool rayTris(const float* o, const float* d, float maxT, float& t) const;
     bool rayBox(const Box& b, const float* o, const float* d, float maxT, float& t, float* n) const;
     bool rayAabb(const Box& b, const float* o, const float* d, float maxT, float& t, float* n, bool inside) const;
+};
+
+// Simple movable platform shapes authored in model coordinates. A barrel has
+// circular end caps and a round side; a box uses its actual three local axes.
+struct CargoShape {
+    bool solid=false;
+    int axis=-1;
+    float half[3]={};
+    bool init(const char* mesh,const float* mn,const float* mx);
+    int addTo(Collision& col,const float* m,const float* mn,const float* mx) const;
+    float halfHeight(const float* rotation) const;
+    bool roll(const float* rotation,float* vel,float* spin,float dt) const;
 };
 
 // игрок: ходьба, гравитация, прыжок, ступеньки

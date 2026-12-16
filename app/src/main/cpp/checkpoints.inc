@@ -278,26 +278,57 @@ struct Checkpoint {
         io.require(g.phys.size());
         for(auto& o:g.phys){
             if(!io.ok)return;
-            int flags=io.number(o.dead|o.pinned<<1|o.immortal<<2|l.col.boxOn(o.box)<<3|l.instHidden(o.inst)<<4,0,31);
+            // Bit 5 extends live cargo records. Old saves stop at the rotation.
+            int flags=io.number(o.dead|o.pinned<<1|o.immortal<<2|l.col.boxOn(o.box)<<3|l.instHidden(o.inst)<<4|
+                                ((!o.dead && o.cargo.solid)?32:0),0,63);
+            if((flags&32) && ((flags&1) || !o.cargo.solid)){io.ok=false;return;}
             if(!(flags&1)){
                 // Missing meshes are placeholders with no initialized bounds.
                 if(o.dead){float lo[3],hi[3];if(!l.instModelBox(o.inst,lo,hi)){io.ok=false;return;}}
                 io.scalar(o.hp);io.scalar(o.burn);io.scalar(o.elecT);
                 io.vector(o.pos,3);io.vector(o.R,9);
+                if(flags&32) {
+                    io.vector(o.vel,3,2000);io.vector(o.w,3,2000);
+                    io.scalar(o.sleep,0.f,3600.f);
+                    int motion=io.number(o.ground|o.impactArmed<<1,0,3);
+                    if(io.apply){o.ground=motion&1;o.impactArmed=motion&2;}
+                } else if(io.apply && o.cargo.solid) {
+                    for(float& v:o.vel)v=0;
+                    for(float& w:o.w)w=0;
+                    o.sleep=1; o.ground=true; o.impactArmed=false;
+                }
             }
             if(!io.apply)continue;
             o.dead=flags&1;o.pinned=flags&2;o.immortal=flags&4;
             if(o.inst>=0){
                 l.setHidden(o.inst,flags&16);
                 if(o.dead)l.lightsOff(o.inst);
-                else if(!o.pinned&&!o.vehicle){
+                else if((!o.pinned||o.cargo.solid)&&!o.vehicle){
                     float m[16]={o.R[0],o.R[1],o.R[2],0,o.R[3],o.R[4],o.R[5],0,o.R[6],o.R[7],o.R[8],0,0,0,0,1};
                     for(int k=0;k<3;++k)m[12+k]=o.pos[k]-(o.R[k]*o.c[0]+o.R[k+3]*o.c[1]+o.R[k+6]*o.c[2]);
+                    if(o.cargo.solid) {
+                        o.hz=o.cargo.halfHeight(o.R);
+                        if(o.pinned)memcpy(o.M0,m,sizeof m);
+                    }
                     l.moveInstance(o.inst,m);
                     if(o.box>=0)l.col.setBox(o.box,m);
                 }
             }
-            if(o.box>=0)l.col.enableBox(o.box,flags&8);
+            if(o.box>=0) {
+                // Legacy records did not have colliders for movable loads.
+                const bool enabled=(flags&8) || (o.cargo.solid && !(flags&32));
+                l.col.enableBox(o.box,o.cargo.solid ? enabled && !o.dead && !(flags&16) : enabled);
+            }
+        }
+        // The collider IDs and revisions belong to this particular map load.
+        // Only resolve supports after every box has its restored transform.
+        if(io.apply)for(auto& o:g.phys) if(o.cargo.solid) {
+            o.support=-1;o.supportRevision=0;
+            if(o.dead || o.pinned || !l.col.boxOn(o.box) || (!o.ground && o.sleep<=.8f))continue;
+            float z;
+            if(o.cargoFloor(l.col,.24f,.32f,z,o.support))
+                o.supportRevision=l.col.boxRevision(o.support);
+            else {o.sleep=0;o.ground=false;}
         }
     }
     static void story(IO& io, App& a,int mx){
@@ -425,6 +456,16 @@ struct Checkpoint {
         hr::CheckpointFile::Record rec{1,fingerprint(a),chapter(a),{}};
         IO out{rec.bytes};
         const bool encoded=snapshot(out,a);
+        int cargo=-1,support=-1;
+        float speed=0,spin=0;
+        for(int i=0;i<int(a.game.phys.size());++i) {
+            auto& o=a.game.phys[i];
+            if(o.dead || o.pinned || !o.cargo.solid || o.support<0 || !a.level->col.boxOn(o.box)) continue;
+            cargo=i; support=o.support; speed=o.vel[0]; spin=o.w[1];
+            o.vel[0]+=3; o.w[1]-=5; o.support=-1;
+            a.level->col.enableBox(o.box,false);
+            break;
+        }
         const float h=a.game.health,x=a.player.pos[0];
         a.game.health=0;a.player.pos[0]=x+1;
         auto wrong=rec;wrong.chapter++;
@@ -433,6 +474,13 @@ struct Checkpoint {
         if(!wrong.bytes.empty())wrong.bytes.pop_back();
         rejected&=!apply(a,wrong)&&a.game.health==0;
         bool restored=encoded&&apply(a,rec)&&a.game.health==h&&a.player.pos[0]==x;
+        if(cargo>=0) {
+            const auto& o=a.game.phys[cargo];
+            bool intact=a.level->col.boxOn(o.box) && o.support==support &&
+                        o.supportRevision==a.level->col.boxRevision(support) && o.vel[0]==speed && o.w[1]==spin;
+            LOGI("checkpoint cargo: id=%d support=%d restored=%d",o.ent,o.support,int(intact));
+            restored&=intact;
+        }
         LOGI("test checkpoint: fired=%d restored=%d rejected=%d bytes=%zu",fired,restored,rejected,rec.bytes.size());
     }
 #endif

@@ -57,12 +57,15 @@ int Collision::addBox(const float* m, const float* mn, const float* mx) {
 void Collision::setBox(int id, const float* m) {
     if (id < 0 || id >= (int)boxes.size()) return;
     Box& b = boxes[id];
+    if (++b.revision==0) b.revision=1;
     for (int a = 0; a < 3; a++) {
         float l = sqrtf(m[a * 4] * m[a * 4] + m[a * 4 + 1] * m[a * 4 + 1] + m[a * 4 + 2] * m[a * 4 + 2]);
         for (int k = 0; k < 3; k++) b.ax[a][k] = l > 1e-6f ? m[a * 4 + k] / l : (float)(a == k);
         b.e[a] = b.le[a] * l;
     }
     for (int k = 0; k < 3; k++) b.c[k] = m[12 + k] + m[k] * b.lc[0] + m[4 + k] * b.lc[1] + m[8 + k] * b.lc[2];
+    for (int k=0;k<3;++k)
+        b.extent[k]=fabsf(b.ax[0][k])*b.e[0]+fabsf(b.ax[1][k])*b.e[1]+fabsf(b.ax[2][k])*b.e[2]+.001f;
     if (!b.lt.empty()) {
         b.wt.resize(b.lt.size());
         for (size_t i = 0; i + 2 < b.lt.size(); i += 3) {
@@ -183,19 +186,25 @@ int Collision::boxUnder(float x, float y, float zTop, float zMin) const {
     int best = -1; float bz = zMin;
     for (size_t i = 0; i < boxes.size(); i++) {
         const Box& b = boxes[i];
-        if (!b.on) continue;
+        if (!b.on || !b.nearXY(x,y)) continue;
         float o[3] = {x, y, zTop}, d[3] = {0, 0, -1}, t, n[3];
         if (rayBox(b, o, d, zTop - zMin, t, n) && n[2] >= 0.45f && (best < 0 || zTop - t > bz)) { bz = zTop - t; best = (int)i; }
     }
     return best;
 }
 
-bool Collision::groundBelow(float x, float y, float zTop, float zMin, float& zHit, float& nz) const {
+bool Collision::groundBelow(float x, float y, float zTop, float zMin, float& zHit, float& nz,
+                            int ignoreBox, int* support) const {
     bool hit = false; zHit = zMin;
-    for (auto& b : boxes) {
-        if (!b.on) continue;
+    if (support) *support=-1;
+    for (int i=0;i<int(boxes.size());++i) {
+        const auto& b=boxes[i];
+        if (!b.on || i==ignoreBox || !b.nearXY(x,y) || b.c[2]+b.extent[2]<zHit || b.c[2]-b.extent[2]>zTop) continue;
         float o[3] = {x, y, zTop}, d[3] = {0, 0, -1}, t, n[3];
-        if (rayBox(b, o, d, zTop - zMin, t, n) && n[2] >= 0.45f && (!hit || zTop - t > zHit)) { zHit = zTop - t; nz = n[2]; hit = true; }
+        if (rayBox(b, o, d, zTop - zMin, t, n) && n[2] >= 0.45f && (!hit || zTop - t > zHit)) {
+            zHit=zTop-t; nz=n[2]; hit=true;
+            if (support) *support=i;
+        }
     }
     if (!nx) return hit;
     int cx0, cy0, cx1, cy1;
@@ -221,6 +230,7 @@ bool Collision::groundBelow(float x, float y, float zTop, float zMin, float& zHi
         float nzz = fabsf(n[2]) / nl;
         if (nzz < 0.45f) continue;   // стена, не пол
         zHit = z; nz = nzz; hit = true;
+        if (support) *support=-1;
     }
     return hit;
 }
@@ -249,11 +259,12 @@ static void closestOnTri(const float* p, const float* a, const float* b, const f
     for (int i = 0; i < 3; i++) r[i] = a[i] + ab[i] * v + ac[i] * w;
 }
 
-bool Collision::pushSphere(float* c, float r, float* nrm) const {
+bool Collision::pushSphere(float* c, float r, float* nrm, int ignoreBox) const {
     nrm[0] = nrm[1] = nrm[2] = 0;
     bool any = false;
-    for (auto& b : boxes) {
-        if (!b.on) continue;
+    for (int id=0;id<int(boxes.size());++id) {
+        const auto& b=boxes[id];
+        if (!b.on || id==ignoreBox || !b.nearXY(c[0],c[1],r) || fabsf(c[2]-b.c[2])>b.extent[2]+r) continue;
         if (!b.wt.empty()) {   // подвижная модель: сфера против её треугольников (если задевает габарит)
             float p[3]; sub3(c, b.c, p); bool near = true;
             for (int a = 0; a < 3; a++) if (fabsf(dot3(p, b.ax[a])) > b.e[a] + r) near = false;
@@ -319,6 +330,84 @@ bool Collision::pushSphere(float* c, float r, float* nrm) const {
         }
     if (any) { float l = sqrtf(dot3(nrm, nrm)); if (l > 0) for (int i = 0; i < 3; i++) nrm[i] /= l; }
     return any;
+}
+
+bool CargoShape::init(const char* mesh,const float* mn,const float* mx) {
+    *this=CargoShape{};
+    if (!mesh) return false;
+    const char* name=strrchr(mesh,'/');
+    name=name?name+1:mesh;
+    auto starts=[&](const char* s){return strncmp(name,s,strlen(s))==0;};
+    const bool drum=starts("barrel_") || starts("emp_barrel");
+    // Restrict walkable proxies to compact loads. In particular a cable, a
+    // wall-mounted box or a whole box_wall must not become a rectangular wall.
+    if (!drum && !starts("carton_") && !starts("cardboard_box_") && !starts("beer_crate_") &&
+        !starts("tech_crate_") && !starts("metal_crate_") && !starts("tools_box_") &&
+        !starts("pc_case_") && !starts("tv_crt_") && !starts("palette_")) return false;
+    for (int k=0;k<3;++k) {
+        half[k]=(mx[k]-mn[k])*.5f;
+        if (!(half[k]>.05f && half[k]<2.f)) return false;
+    }
+    if (drum) axis=int(std::max_element(half,half+3)-half);
+    solid=true;
+    return true;
+}
+
+int CargoShape::addTo(Collision& col,const float* m,const float* mn,const float* mx) const {
+    if (!solid) return -1;
+    const int id=col.addBox(m,mn,mx);
+    if (axis<0) return id;
+    // Sixteen faces keep the cylinder's ground error below 1 cm on a 1 m drum.
+    constexpr int sides=16;
+    const int a=(axis+1)%3,b=(axis+2)%3;
+    std::vector<float> triangles;
+    triangles.reserve(36*sides);
+    auto vertex=[&](int side,bool top) {
+        float p[3];
+        p[axis]=top?mx[axis]:mn[axis];
+        float angle=side*(6.283185307f/sides);
+        p[a]=(mn[a]+mx[a])*.5f+(side<0?0:half[a]*cosf(angle));
+        p[b]=(mn[b]+mx[b])*.5f+(side<0?0:half[b]*sinf(angle));
+        triangles.insert(triangles.end(),p,p+3);
+    };
+    for (int i=0;i<sides;++i) {
+        int j=(i+1)%sides;
+        vertex(i,0); vertex(j,0); vertex(i,1);
+        vertex(j,0); vertex(j,1); vertex(i,1);
+        vertex(-1,1); vertex(i,1); vertex(j,1);
+        vertex(-1,0); vertex(j,0); vertex(i,0);
+    }
+    col.setBoxMesh(id,triangles,m);
+    return id;
+}
+
+float CargoShape::halfHeight(const float* rotation) const {
+    float z[3];
+    for(int k=0;k<3;k++) z[k]=half[k]*fabsf(rotation[3*k+2]);
+    if (axis<0) return z[0]+z[1]+z[2];
+    return z[axis]+std::hypot(z[(axis+1)%3],z[(axis+2)%3]);
+}
+
+bool CargoShape::roll(const float* rotation,float* vel,float* spin,float dt) const {
+    if (axis<0) return false;
+    const float* ax=rotation+3*axis;
+    float len=sqrtf(dot3(ax,ax)),xy=std::hypot(ax[0],ax[1]);
+    if (xy<1.e-5f || fabsf(ax[2])>.42f*len) return false;
+    const float ux=ax[0]/xy,uy=ax[1]/xy, radius=halfHeight(rotation)-fabsf(ax[2])*half[axis];
+    if (radius<.01f) return false;
+    // For a solid cylinder I = mr²/2. Resolve slip at the ground contact,
+    // damping rolling less than sliding along the axis. Correct axial tilt.
+    float side=vel[0]*uy-vel[1]*ux;
+    float angular=dot3(spin,ax)/len;
+    float speed=(2*side+angular*radius)/3*expf(-.85f*dt);
+    float slide=(vel[0]*ux+vel[1]*uy)*expf(-7*dt);
+    vel[0]=ux*slide+uy*speed;
+    vel[1]=uy*slide-ux*speed;
+    float tilt=-7.f*ax[2]/len;
+    spin[0]=ux*speed/radius+uy*tilt;
+    spin[1]=uy*speed/radius-ux*tilt;
+    spin[2]=0;
+    return true;
 }
 
 void Player::update(const Collision& col, float dt, const float* wish, bool run, bool jump) {

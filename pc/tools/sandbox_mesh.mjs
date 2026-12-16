@@ -49,11 +49,22 @@ export class SandboxMesh {
   }
   // Polygon order is corrected to match the supplied plane normal. Optional
   // index list is used for tessellated displacement grids and imported props.
-  surface(id,vertices,uv,normal,indices=null,normals=null) {
+  surface(id,vertices,uv,normal,indices=null,normals=null,textureAxes=null) {
     if(!this.mats.has(id)||vertices.length<3||vertices.length>65535)throw Error('Invalid surface '+id)
     const a=vertices[0],b=vertices[1],c=vertices[2]
     const n=normal||unit(cross(sub(b,a),sub(c,a)))
-    const tangent=unit(sub(b,a))
+    let tangent=unit(sub(b,a)),sign=1
+    // Texinfo uses parallel projection along the brush plane. Recover the
+    // texture's tangent frame, including mirrored UVs on opposite walls.
+    if(textureAxes){
+      const [u,v]=textureAxes
+      const t=cross(v,n)
+      if(dot(t,t)>1e-14){
+        const q=dot(t,u)<0?-1:1
+        tangent=unit(t.map(c=>c*q))
+        sign=dot(cross(n,tangent),v)
+      }
+    }
     const key=[id,...a.map(x=>Math.floor(x/32))].join(':')
     let chain=this.groups.get(key)
     if(!chain)this.groups.set(key,chain=[])
@@ -70,7 +81,7 @@ export class SandboxMesh {
         raw.writeFloatLE(p[j],o+j*4)
         g.min[j]=Math.min(p[j],g.min[j]); g.max[j]=Math.max(p[j],g.max[j])
       }
-      raw.writeUInt32LE(packed(tangent),o+12)
+      raw.writeUInt32LE(packed(tangent,sign),o+12)
       raw.writeUInt32LE(0xffffffff,o+16)
       raw.writeUInt32LE(packed(normals?.[i]||n),o+20)
       raw.writeUInt16LE(half(uv[i][0]),o+24)

@@ -6,7 +6,7 @@ import {basename} from 'node:path'
 
 process.chdir(fileURLToPath(new URL('.',import.meta.url)))
 const cc=process.env.CXX || 'C:/Program Files/Windhawk/Compiler/bin/clang++.exe'
-const out='../release_beta40/DimoboxHRRedux_x86', eng='../app/src/main/cpp', sq=eng+'/third_party/squirrel'
+const out='../release_beta41/DimoboxHRRedux_x86', eng='../app/src/main/cpp', sq=eng+'/third_party/squirrel'
 const obj='build-x86', target='--target=i686-w64-windows-gnu'
 for (const dir of [obj,out]) mkdirSync(dir,{recursive:true})
 // MinGW otherwise defines off_t as a 32-bit long, even for pc_arch_level2.bin (> 2 GiB).

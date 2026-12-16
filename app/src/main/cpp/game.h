@@ -14,6 +14,7 @@
 #include "skinned.h"
 #include "avatar_rig.h"
 #include "local_view.h"
+#include "avatar_inventory.h"
 #include "ragdoll.h"
 #include "gorilla_damage.h"
 
@@ -197,6 +198,7 @@ public:
     void drawBeams(const float* cam, const float* R, const float* U);
 #ifdef HR_PC
     void testCircuits(Level& level, bool start);
+    void testCargo(Level& level);
     int testActivePickups() const {
         int n=0;
         for(const auto& p:pickups)if(p.active)++n;
@@ -215,7 +217,12 @@ public:
     bool hasAvatarViewModel() const {
         return avatarExternalItem && avatarView==1 && !vr && avatarItem.active();
     }
-    void reloadAvatarItem() { if (avatarExternalItem && avatarView) avatarItem.reload(mix); }
+    bool avatarAmmoActive() const { return avatarView && avatarExternalItem && avatarInventory.active(); }
+    void reloadAvatarItem() { if (avatarAmmoActive()&&!infAmmo) avatarInventory.requestReload(); }
+    void refillAvatarAmmo() { avatarInventory.refill(); avatarItem.cancelReload(mix); }
+    int avatarReserve() const { return avatarAmmoActive()?avatarInventory.reserve():0; }
+    bool avatarReloading() const { return avatarAmmoActive()&&avatarInventory.reloading(); }
+    std::string avatarAmmoText(bool english=false) const;
     float avatarHand[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     void draw(const Archives& A, const float* VP, const float* cam, const float* fog, float fogD, float fogM, const float planes[6][4]);
     // оружие в руках: своя проекция поверх сцены
@@ -281,9 +288,15 @@ public:
     ScanInfo scan;
     int scanIdx = -1;
     float modeShowT = 0;   // сколько ещё показывать название режима
-    float ammoFrac() const { return curGun ? ep2 / ep2Max : ep1 / ep1Max; }
-    float reloadFrac() const { float r = modes[curGun][curMode[curGun]].reload; return r > 0.05f ? std::max(0.f, std::min(1.f, 1.f - fireCd / r)) : 1.f; }
-    int ammo() const { return (int)ceilf(curGun ? ep2 : ep1); }
+    float ammoFrac() const {
+        if(avatarAmmoActive())return avatarInventory.capacity()?float(avatarInventory.clip())/avatarInventory.capacity():1.f;
+        return curGun ? ep2 / ep2Max : ep1 / ep1Max;
+    }
+    float reloadFrac() const {
+        if(avatarAmmoActive())return avatarInventory.progress();
+        float r = modes[curGun][curMode[curGun]].reload; return r > 0.05f ? std::max(0.f, std::min(1.f, 1.f - fireCd / r)) : 1.f;
+    }
+    int ammo() const { return avatarAmmoActive()?avatarInventory.clip():(int)ceilf(curGun ? ep2 : ep1); }
     // светящиеся точки (снаряды, взрывы, лучи) для отрисовки через Hud
 
     // player.nut: HP_max 100, Armor_max 75, EP1/EP2 по 200; режим automatic тратит 0.5 EP1 за выстрел
@@ -384,6 +397,11 @@ private:
     void playerHit(float dmg, const float* from);
     void fxQuad(const float* c, const float* ax, const float* ay, GLuint tex, float r, float g, float b, float a, int mirror = 0, const float* uv = nullptr);
     struct PhysObj {
+        CargoShape cargo;
+        bool impactArmed=false;
+        int support=-1;
+        unsigned supportRevision=0;
+        bool cargoFloor(const Collision& col,float above,float below,float& gz,int& id) const;
         float circuitBreak = .05f;
         int inst; float R[9], pos[3], vel[3] = {0, 0, 0}, w[3] = {0, 0, 0}, c[3], r, hz, mass, hp, hpMax, cdRatio, cd;
         float burn = -1, sleep = 0, hitCd = 0; bool explosive, dead = false, ground = false;
@@ -540,6 +558,11 @@ private:
     SkinnedModel bodyModel; bool bodyOk = false; const Clip* landClip = nullptr;
     hr::AvatarRig avatar;
     hr::LocalView avatarItem;
+    hr::AvatarInventory avatarInventory;
+    struct AvatarBolt { float pos[3]{},velocity[3]{},ttl=3.f; };
+    std::vector<AvatarBolt> avatarBolts;
+    float traceImpact(Level&,const float* eye,const float* d,float damage,float range,bool walls);
+    void advanceAvatarBolts(Level&,float dt);
     void updateAvatar(const Archives& A, const Player& pl, const float* fwd, float dt);
     void drawAvatar(const float* cam);
     int boneHead = -1, boneHand = -1;

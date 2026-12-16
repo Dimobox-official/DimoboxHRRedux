@@ -33,6 +33,7 @@ void Sandbox::mount(App& a){
 #ifdef __ANDROID__
     // Optional caches for private builds. User-supplied files in the selected directory win.
     add("pc_arch_dimobox_gm_construct.bin","data/levels/gm_construct/gm_construct.rhm");
+    add("pc_arch_dimobox_gm_flatgrass.bin","data/levels/gm_flatgrass/gm_flatgrass.rhm");
     add("pc_arch_dimobox_models.bin","data/dimobox/phys.dms");
     add("pc_arch_hl2view.bin","data/local/hl2/pistol.hvm");
 #endif
@@ -46,6 +47,7 @@ void Sandbox::init(App& a){
     auto& g=a.game;
     oldGun=g.curGun;oldKatana=g.katana;oldMode[0]=g.curMode[0];oldMode[1]=g.curMode[1];
     savedXp=g.xp;
+    lastShot=g.shotCount;
     g.god=false;g.infAmmo=false;g.setUnlockAll(true);
     g.avatarView=1;
     memcpy(spawn,a.player.pos,12);
@@ -108,10 +110,23 @@ void Sandbox::matrix(const Prop& p,float* m)const{
     const float c=cosf(p.yaw),s=sinf(p.yaw);
     const float t[]={s,-c,0,0,c,s,0,0,0,0,1,0,p.p[0],p.p[1],p.p[2],1};
     memcpy(m,t,sizeof t);
+    if(p.type==Drum&&p.tilt>0){
+        const float u=cosf(p.tilt),v=sinf(p.tilt),sn=sinf(p.spin),cs=cosf(p.spin);
+        const float h=models[Drum].hi[2]*.5f;
+        const float r=std::max(models[Drum].hi[0],models[Drum].hi[1]);
+        for(int k=0;k<3;k++){
+            float y=t[4+k]*u-t[8+k]*v;
+            m[8+k]=t[4+k]*v+t[8+k]*u;
+            m[k]=t[k]*cs+y*sn;m[4+k]=y*cs-t[k]*sn;
+            m[12+k]+=t[8+k]*(h*u+r*v)-h*m[8+k];
+        }
+    }
 }
 void Sandbox::box(App& a,Prop& p){
     auto& col=a.level->col;
-    float m[16];matrix(p,m);auto& mesh=models[p.type];
+    float m[16];auto& mesh=models[p.type];
+    // A circular shell must not climb up and down the corners of a spinning collision box.
+    if(p.type==Drum){auto shell=p;shell.spin=0;matrix(shell,m);}else matrix(p,m);
     for(int k=0;k<3;++k){
         float center=(mesh.hi[k]+mesh.lo[k])*.5f;
         for(int j=0;j<3;++j){
@@ -156,13 +171,14 @@ int Sandbox::place(App& a,int type){
 void Sandbox::erase(App& a,int id){
     if(id<0||id==ride||props[id].type<0)return;
     if(held==id)held=-1;
-    auto& p=props[id];a.level->col.enableBox(p.box,false);p.type=-1;
+    auto& p=props[id];a.level->col.enableBox(p.box,false);p.type=-1;wakeProps();
 }
 void Sandbox::grab(App& a,bool freeze){
     if(held<0)return;
     auto& p=props[held];
     p.fixed=freeze;
-    if(freeze)memset(p.v,0,12);
+    p.sleep=0;
+    if(freeze){memset(p.v,0,12);p.tipRate=p.yawRate=0;}
     held=-1;beam=false;
     if(freeze)message(a,"Объект зафиксирован");
 }
@@ -237,7 +253,7 @@ void Sandbox::tick(App& a,const float* pos,const float* aim,bool fire,float dt){
         if(c.raycast(pos,aim,38.f,hit)&&c.lastBox>=0){
             for(int i=0;i<int(props.size());i++)if(props[i].type>=0&&props[i].box==c.lastBox){
                 if(item==Tool){erase(a,i);message(a,"Объект удалён");}
-                else{held=i;distance=std::clamp(hit+.3f,2.4f,24.f);props[i].fixed=false;}
+                else{held=i;distance=std::clamp(hit+.3f,2.4f,24.f);props[i].fixed=false;wakeProps();}
                 break;
             }
         }
@@ -245,43 +261,14 @@ void Sandbox::tick(App& a,const float* pos,const float* aim,bool fire,float dt){
     }
     if(!fire&&held>=0)grab(a,false);
     prevFire=fire;
-    for(int i=0;i<int(props.size());i++){
-        auto& p=props[i];
-        if(p.type<0||p.fixed||i==ride)continue;
-        c.enableBox(p.box,false);
-        const auto& mesh=models[p.type];
-        float radius=std::max(mesh.hi[0],mesh.hi[1]),height=mesh.hi[2]*.5f;
-        if(i==held){
-            float len=distance;
-            if(c.raycast(pos,aim,distance+radius,len))len-=radius+.12f;
-            if(len<radius+1.f){grab(a,false);c.enableBox(p.box,true);continue;}
-            for(int k=0;k<3;++k){
-                float error=pos[k]+aim[k]*len-(k==2?height:0)-p.p[k];
-                p.v[k]=std::clamp(error*11.f,-16.f,16.f);
-            }
-            p.yaw+=turn*dt;
-            beam=true;
-        }else p.v[2]=std::max(-24.f,p.v[2]-dt*16.f);
-        float dest[3]={p.p[0],p.p[1],p.p[2]+height};
-        for(int k=0;k<3;k++){
-            float step=p.v[k]*dt;
-            if(fabsf(step)<.00001f)continue;
-            float axis[3]={};axis[k]=step<0?-1.f:1.f;float t;
-            const float extent=k==2?height:radius;
-            if(c.raycast(dest,axis,extent+fabsf(step)+.01f,t)){
-                step=axis[k]*std::clamp(t-extent-.01f,0.f,fabsf(step));p.v[k]=0.f;
-            }
-            dest[k]+=step;
-        }
-        if(hypotf(dest[0]-a.player.pos[0],dest[1]-a.player.pos[1])>radius+.32f||dest[2]-height>a.player.pos[2]+1.85f||dest[2]+height<a.player.pos[2]){
-            memcpy(p.p,dest,12);p.p[2]-=height;
-        }else memset(p.v,0,12);
-        if(i!=held)for(int j=0;j<2;j++)p.v[j]*=std::max(0.f,1.f-dt*3.f);
-        if(p.p[2]<a.level->bmin[2]-12){erase(a,i);continue;}
-        box(a,p);
-        if(i==held){memcpy(beamEnd,p.p,12);beamEnd[2]+=height;}
+    // Game::update resolves shots after this tick. Process the completed shot once next frame.
+    if(lastShot!=g.shotCount){
+        lastShot=g.shotCount;
+        if(ride<0&&item!=Phys&&item!=Tool)nudge(a,pos,aim,1.f);
     }
+    simulate(a,pos,aim,dt);
 }
+#include "sandbox_physics.inc"
 void Sandbox::camera(App& a,const float* fwd){
     if(!active||!third||a.fly)return;
     const float r=ride>=0?6.6f:3.35f;

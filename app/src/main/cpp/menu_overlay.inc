@@ -18,6 +18,7 @@ struct MenuLabel { std::string text; float x,y,h,r,g,b,a; int align; };
 
 void Menu::switchOverlay(int target) {
     if(target==page || target<0 || target>=(int)pages.size()) return;
+    if(target==0 && screenPanel && machineOk){activate(0);return;}
     finishSlider(); page=target; pageAge=0; hot=-1; hotT=0;
     hits.clear(); lhits.clear(); rayHot=false;
     LOGI("menu: section %d",page);
@@ -87,7 +88,7 @@ bool Menu::drawOverlay(int W,int H) {
     const int group=menuGroup(page);
     const Page& pg=pages[page];
     const int count=(int)pg.items.size();
-    constexpr unsigned ink=0x06121b, navy=0x0d2735, white=0xeaf9fc, ice=0x78eee9, muted=0x91b3c1, orange=0xffac43;
+    constexpr unsigned ink=0x041118, navy=0x143746, white=0xd6f4ff, ice=0x8ce1ff, muted=0x94b8c5, orange=0xffb76b;
     std::vector<MenuVertex> v; v.reserve(640);
     std::vector<MenuLabel> labels; labels.reserve(48);
     auto vertex=[&](float x,float y,unsigned color,float opacity){
@@ -124,7 +125,7 @@ bool Menu::drawOverlay(int W,int H) {
         quad(0,0,px*3,h,ice,.7f);
         stripes(x,.096f*h,.023f*h,ice);
         text("D I M O B O X",x+.044f*h,.096f*h,.025f*h,muted,0,width*.65f);
-        text("BETA  40",x+width,.096f*h,.025f*h,ice,2,width*.31f);
+        text("BETA  41",x+width,.096f*h,.025f*h,ice,2,width*.31f);
         text("HARD RESET",x,.192f*h,.122f*h,white,0,width);
         text("R E D U X",x+.003f*h,.271f*h,.046f*h,orange,0,width*.5f);
         quad(x+.188f*h,h*.271f,width-.188f*h,px,orange,.93f,.04f);
@@ -163,7 +164,7 @@ bool Menu::drawOverlay(int W,int H) {
         const float left=group<0?x0:x0+rail+gap;
         const float body=x1-left;
         const float top=.184f*h, bottom=.929f*h;
-        quad(0,0,w,h,ink,.65f,.38f);
+        quad(0,0,w,h,ink,.52f,.37f);
         quad(x0-px*2,titleY-.044f*h,rail,.088f*h,focused(pageHit(parent))?0x20515a:ink,.94f);
         text(T("<   Назад","<   Back"),x0+.025f*h,titleY,.039f*h,ice,0,rail-.042f*h);
         quad(x0,.154f*h,maxPanel,px,0x88cede,.55f,.08f);
@@ -207,7 +208,7 @@ bool Menu::drawOverlay(int W,int H) {
                 if(it.kind==0 && it.id>=0 && page!=8 && it.id!=54 && it.id!=89) continue;
                 rows.push_back(i);
             }
-            quad(left,top,body,bottom-top,ink,.945f,.865f);
+            quad(left,top,body,bottom-top,ink,.91f,.80f);
             const float pad=body*.04f;
             const float start=top+.102f*h;
             const float row=std::min(.109f*h,(bottom-start-.016f*h)/std::max(1,(int)rows.size()));
@@ -263,6 +264,58 @@ bool Menu::drawOverlay(int W,int H) {
             text(note,left,.963f*h,.026f*h,muted,0,body);
         } else {
             text(pg.title,x0+rail+gap,titleY,.05f*h,white,0,maxPanel-rail-gap);
+            if(page==1 && maxPanel>1.3f*h){
+                // Keep campaign ordering independent of the installed archive set.
+                std::vector<int> groups[3];
+                for(int i=0;i<count-1;i++){
+                    auto name=hr::chapterId(levels[i]);
+                    int category=hr::chapterIndex(name)<hr::chapterCount?0:
+                        (name.find("_surv")!=std::string::npos?1:2);
+                    groups[category].push_back(i);
+                }
+                const float wd=(maxPanel-2*gap)/3.f;
+                const float title=.072f*h;
+                const float height=std::min(.107f*h,(bottom-top-title)/std::max(1,int((groups[0].size()+1)/2)));
+                auto heading=[&](float x,float y,float width,std::string name){
+                    quad(x,y,width,title-px*2,navy,.88f,.58f);
+                    quad(x,y+title-3*px,width,px,ice,.87f,.1f);
+                    text(name,x+.023f*h,y+title*.45f,.031f*h,ice,0,width-.05f*h);
+                };
+                auto option=[&](int i,float x,float y,float size){
+                    bool sel=focused(i);
+                    float bh=size-.007f*h;
+                    quad(x,y,wd,bh,sel?0x18546c:ink,sel?.9f:.84f);
+                    quad(x,y,wd,px,ice,sel?.88f:.28f);
+                    quad(x,y+bh-px,wd,px,ice,sel?.88f:.28f);
+                    for(float a:{x,x+wd-px})quad(a,y,px,bh,ice,sel?.88f:.3f);
+                    int chapter=hr::chapterIndex(hr::chapterId(levels[i]));
+                    float start=.021f*h;
+                    if(chapter<hr::chapterCount){
+                        char num[8];snprintf(num,sizeof num,"%02d",chapter+1);
+                        text(num,x+start,y+bh*.5f,.027f*h,(campaign.completed&(1u<<chapter))?orange:ice,0,.056f*h);
+                        start+=.058f*h;
+                    }
+                    // This layout already names each mode in the column header.
+                    const auto& caption=pg.items[i].text;
+                    auto sep=chapter<hr::chapterCount ? std::string::npos : caption.find_first_of(":/");
+                    auto first=sep==std::string::npos ? 0 : caption.find_first_not_of(' ',sep+1);
+                    text(first && first!=std::string::npos ? caption.substr(first) : caption,
+                         x+start,y+bh*.5f,std::min(.036f*h,bh*.57f),sel?0xffffff:white,0,wd-start-.018f*h);
+                    target(x,y,wd,size,i);
+                };
+                heading(x0,top,2*wd+gap,T("КАМПАНИЯ","CAMPAIGN"));
+                const int per=std::max(1,int((groups[0].size()+1)/2));
+                for(int j=0;j<int(groups[0].size());++j)
+                    option(groups[0][j],x0+(j/per)*(wd+gap),top+title+(j%per)*height,height);
+                float sy=top,xx=x0+2*(wd+gap);
+                const int headers=!groups[1].empty()+int(!groups[2].empty());
+                const float pitch=std::min(height,(bottom-top-title*headers-.016f*h)/std::max(1,int(groups[1].size()+groups[2].size())));
+                for(int j:{1,2})if(!groups[j].empty()){
+                    heading(xx,sy,wd,j==1?T("ВЫЖИВАНИЕ","SURVIVAL"):T("ПЕСОЧНИЦА","SANDBOX"));sy+=title;
+                    for(int i:groups[j]){option(i,xx,sy,pitch);sy+=pitch;}
+                    sy+=.016f*h;
+                }
+            }else{
             int cols=page==1 ? (count>19?3:2) : 1;
             const float wd=(maxPanel-gap*(cols-1))/cols;
             const int nr=std::max(1,(count-1+cols-1)/cols);
@@ -286,6 +339,7 @@ bool Menu::drawOverlay(int W,int H) {
                 if(it.kind==2) text(it.val>.5f?T("Вкл","On"):T("Выкл","Off"),x+wd-.032f*h,y+row*.5f,fh,it.val>.5f?ice:muted,2,.158f*h);
                 if(it.enabled) target(x,y,wd,row,i);
             }
+            }
         }
         back();
     }
@@ -297,6 +351,12 @@ bool Menu::drawOverlay(int W,int H) {
     glDrawArrays(GL_TRIANGLES,0,(GLsizei)v.size());
     glBindVertexArray(0);
     const float M[16]={2/w,0,0,0,0,2/h,0,0,0,0,1,0,-1,-1,0,1};
+    if(hud&&page>0){
+        glBlendFunc(GL_SRC_ALPHA,GL_ONE);
+        hud->panelSprite(M,"menu_window_2x3",w*.5f,h*.504f,.987f*h,.56f,.83f,1.f,.31f*alpha,maxPanel*1.065f);
+        hud->panelSprite(M,"menu_window_2x3_blenda",w*.5f,h*.504f,.987f*h,.54f,.85f,1.f,(.10f+.03f*sinf(time*3))*alpha,maxPanel*1.065f);
+        glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    }
     for(auto& l:labels) font.draw(M,l.text,l.x,l.y,l.h,l.r,l.g,l.b,l.a,l.align);
     glEnable(GL_DEPTH_TEST);
     return true;

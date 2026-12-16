@@ -13,16 +13,23 @@
 #include "archive.h"
 
 struct AixCurve {
-    std::vector<float> x, y;   // узлы (x — доля времени, если byTime; иначе узлы пути)
+    struct Key {
+        float x, y, time = -1;
+        float inX = 0, inY = 0, outX = 0, outY = 0;
+    };
+    std::vector<Key> keys;
     bool byTime = false;
     float ymin = 0, ymax = 1;
-    float at(float u) const;   // значение (для position — по y; x пути — отдельно)
-    float atX(float u) const;
+    float at(float u, float* pathX = nullptr) const;
 };
 
 struct AixObj {
     std::string id, sprite;
-    float start = 0, len = -1; bool loop = false, kfv = false, vbs = false, visible = true, render = true, keepAspect = false;
+    float start = 0, len = -1; bool loop = false, kfv = false, vbs = false, visible = true, render = true;
+    char keepAspect = 0;
+    int loops = 0;
+    bool randomChild = false, clipChildren = false, clipToParent = false, independentScale = false;
+    bool colorFromParent = false, differentSprite = false;
     float bw = 1, bh = 1;      // base_size (<0 — доля как у другой оси / по пропорциям спрайта)
     uint32_t col0 = 0xFFFFFFFF, col1 = 0xFFFFFFFF;
     std::map<std::string, AixCurve> curves;
@@ -30,7 +37,8 @@ struct AixObj {
     int atlas = 0;             // атлас сцены (0 — кнопки)
     int ah = 0, av = 0;        // anchor_horizontal (-1 left, 1 right), anchor_vertical (-1 bottom, 1 top)
     int sprPool = 0; bool sprRepeat = false, fromParent = false;   // sprite_random_pool: sprite, sprite_1..; sprite_from_parent
-    std::vector<std::vector<AixObj>> extPool; bool extRepeat = false;   // external_animatix_random_pool: варианты детей
+    // У каждого подключённого AIX свой корень с размером, таймером и собственными пулами.
+    std::vector<std::shared_ptr<const AixObj>> extPool; bool extRepeat = false;
     float inten = 1;           // intensity_power
     bool randStart = false;    // timeline_loop_start_random
 };
@@ -42,8 +50,8 @@ public:
     struct Item { float m[16]; int state; std::string extra; };
     void draw(const float* VP, const float* cam, const std::vector<Item>& items, float time);   // cam — позиция камеры
     // рекламный экран: m — матрица animatix, w×h — сетка (м, до масштаба), scene — holoScene(), seed — случайность экземпляра
-    struct Holo { float m[16]; float w, h; int scene; uint32_t seed; float alpha = 1; bool paired = false; };
-    struct Frame { float center[3]{}, width, height; };
+    struct Holo { float m[16]; float w, h; int scene; uint32_t seed; float alpha = 1; bool paired = false; bool cull=false; float alphaBack=1; };
+    struct Frame { float center[3]{}, width, height, rightX = -1; };
     const Frame& panelFrame(int width, int height);
     int holoScene(const std::string& name);   // -1 — нет такой сцены
     void drawHolo(const float* VP, const float* cam, const std::vector<Holo>& items, float time);
@@ -51,20 +59,32 @@ public:
     bool ok() const { return !atl.empty() && atl[0].tex != 0; }
 private:
     struct Spr { float x, y, w, h; };
-    struct Atlas { std::string name; GLuint tex = 0; float tw = 1024, th = 1024; std::map<std::string, Spr> spr; };
+    struct Quad {
+        float c[3], ax[3], ay[3], uv[4], color[4], clipX[3], clipY[3], ad[2];
+    };
+    struct Atlas {
+        std::string name; GLuint tex = 0; float tw = 1024, th = 1024;
+        std::map<std::string, Spr> spr;
+        std::vector<Quad> batch;
+    };
     std::vector<Atlas> atl;
     const Archives* arch = nullptr;
-    AixObj scene[4];   // нет питания, включена, нажата, заблокирована (враги рядом)
-    std::vector<AixObj> holos; std::map<std::string, int> holoIdx;
-    std::map<std::string, AixObj> fileCache;
+    using Scene = std::shared_ptr<const AixObj>;
+    Scene scene[4];   // нет питания, включена, нажата, заблокирована (враги рядом)
+    std::vector<Scene> holos; std::map<std::string, int> holoIdx;
+    std::map<std::string, Scene> fileCache;
     std::map<std::pair<int,int>,Frame> frames;
-    GLuint prog = 0, vao = 0, vbo = 0;
-    GLint uMVP = -1, uC = -1, uAx = -1, uAy = -1, uUV = -1, uCol = -1, uClipC = -1, uClipX = -1, uClipY = -1;
-    GLint uAd = -1;
-    int boundAtlas = -1;
+    GLuint prog = 0, vao = 0, vbo = 0, instances = 0;
+    GLint uMVP = -1;
+    struct Clip { float x0 = -.5f, y0 = -.5f, x1 = .5f, y1 = .5f; };
+    float center[3]{}, dualX[3]{}, dualY[3]{};
+    Clip childClip(const AixObj& o, Clip clip, const float* c, const float* ax, const float* ay) const;
+    void submit(Atlas& at, Quad& q, Clip clip, const float* c, const float* ax, const float* ay);
+    void flush();
     bool holoMode = false;
     int loadAtlas(const std::string& hat);
-    bool parse(const Archives& A, const std::string& file, AixObj& root, int depth, const std::string& forceStart, int atlas);
+    Scene parse(const Archives& A, const std::string& file, int depth, const std::string& forceStart, int atlas);
     void drawObj(const AixObj& o, float t, const float* c, const float* ax, const float* ay, float pw, float ph, float alpha,
-                 const std::string& extra, uint32_t seed, const std::string& parentSpr);
+                 const std::string& extra, uint32_t seed, const std::string& parentSpr,
+                 Clip clip, float parentTime, const float* parentColor, bool root = false);
 };

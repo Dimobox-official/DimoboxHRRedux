@@ -24,7 +24,7 @@ class LocalView {
     LightUniforms lights;
     unsigned bones=0;
     float clock=0, elapsed=0, previousYaw=0, previousPitch=0, lagX=0,lagY=0;
-    float motion=0,phase=0,kick=0;
+    float motion=0,phase=0,kick=0,actionRate=1;
     bool track=false;
     void releaseMesh();
     bool loadModel(const Archives&,const std::string&);
@@ -42,7 +42,10 @@ public:
     void deselect(Mixer*);
     void close(Mixer*);
     void trigger(Mixer*);
-    void reload(Mixer*);
+    float reloadLength() const;
+    void reload(Mixer*,float seconds);
+    void cancelReload(Mixer*);
+    void silence(Mixer*);
     void tick(const Archives& A,const std::string& id,Mixer* mixer,float dt,const float* fwd,float velocity);
     void draw(float aspect,float fov,const Level* level,const float* eye,const float* fwd);
 };

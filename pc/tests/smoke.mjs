@@ -9,7 +9,7 @@ console.log(cwd)
 const x86=process.env.HR_TEST_X86==='1'
 const pack=x86?'DimoboxHRRedux_x86':'DimoboxHRRedux_PC'
 for(const name of x86 ? ['DimoboxHRRedux.exe','assets'] : ['DimoboxHRRedux.exe','openxr_loader.dll','assets'])
- cpSync('../release_beta40/'+pack+'/'+name,cwd+'/'+name,{recursive:true})
+ cpSync('../release_beta41/'+pack+'/'+name,cwd+'/'+name,{recursive:true})
 const maps=process.argv.slice(2)
 if(!maps.length) maps.push('mid1','level2','dlc1_junkyard','level11','dlc1_crusher','dlc1_boss_arena','low3','low3b','low4','mid3','dlc1_factory','dlc1_factory_inside','dlc0_hall_surv','dlc0_pad_surv','dlc1_boss_arena_surv','dlc1_factory_inside_surv')
 const results=[]
@@ -46,6 +46,17 @@ for(const [i,map] of maps.entries()){
    result.ok=result.ok&&s.includes('cln2=1 mech=1')
  }
  const ui=process.env.HR_TEST_UI
+ const cargoFixture=['level2','low3','dlc1_junkyard','dlc1_factory_inside'].includes(map)
+ if(['inventory','cargo','physics'].includes(ui)){
+   const detail=s.split(/\r?\n/).find(line=>line.startsWith(ui+' test: '))
+   result[ui]=detail
+   if(ui==='inventory')result.ok&&=detail==='inventory test: single=1 reload=1 complete=1 persisted=1'
+   if(ui==='physics')result.ok&&=detail==='physics test: fall=1 stack=1 jump=1 wake=1 tip=1 roll=1 stop=1 push=1 faults=0'
+   if(ui==='cargo'){
+     result.ok&&=!!detail?.endsWith('faults=0')
+     if(cargoFixture)result.ok&&=detail.includes('tested=5/5 boxJump=1 barrelJump=1 broke=1 woke=1 impulse=1')
+   }
+ }
  if(ui==='power'){
    result.mechanisms=s.match(/^(?:press|wagon|circuit|switch) test:.+$/gm)||[]
    result.ok&&=result.mechanisms.length>0&&result.mechanisms.every(line=>line.endsWith('faults=0'))
@@ -62,6 +73,7 @@ for(const [i,map] of maps.entries()){
  if(ui==='checkpoint'){
    result.checkpoint=s.match(/^test checkpoint:.+$/m)?.[0]
    result.ok&&=/fired=1 restored=1 rejected=1/.test(result.checkpoint)
+   if(cargoFixture)result.ok&&=/^checkpoint cargo: .+ restored=1$/m.test(s)
  }
  if(ui==='death')result.ok&&=s.includes('death test: restart=1 GL=0')
  if(ui==='resume')result.ok&&=s.includes('resume menu: saved=1 picked=0')&&s.includes('checkpoint: resumed chapter=')&&s.includes('resume test: health=47.0 ok=1')

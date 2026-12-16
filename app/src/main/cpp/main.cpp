@@ -1182,6 +1182,8 @@ struct PropLoader {
                 E.aixW = gw;
                 E.aixH = gh;
                 E.aixAlpha = std::max(0.f, std::min(1.f, F(e, ext0, "Alpha").num(1.f)));
+                E.aixBack=std::clamp(F(e,ext0,"AlphaNotFaced").num(1.f),0.f,1.f);
+                E.aixCull=F(e,ext0,"CullTest").boolean(false);
                 E.visible = F(e, ext0, "Visible").boolean(true);
                 SqVal powered = e.get("AutoActivate");
                 std::string activateTpl = ext0;
@@ -2649,7 +2651,11 @@ static void collectHolograms(App& a, const float* cam, std::vector<Screens::Holo
             a.level->instHidden(screen.inst)) continue;
         const float dx = screen.m[12] - cam[0], dy = screen.m[13] - cam[1], dz = screen.m[14] - cam[2];
         const float distance = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (distance >= 90.f) continue;
+        // A 16-metre aerial billboard is legible much further away than a kiosk screen.
+        auto scale=[&](int k){return hypotf(hypotf(screen.m[k],screen.m[k+1]),screen.m[k+2]);};
+        const float span=std::max(scale(0)*screen.aixW,scale(8)*screen.aixH);
+        const float limit=std::clamp(34.f*span,90.f,540.f);
+        if (distance >= limit) continue;
         bool present = true;
         for (int p = screen.parent; p >= 0; p = a.world.ents[p].parent) {
             const Ent& owner = a.world.ents[p];
@@ -2663,9 +2669,10 @@ static void collectHolograms(App& a, const float* cam, std::vector<Screens::Holo
         memcpy(item.m, screen.m, sizeof item.m);
         item.w = screen.aixW;
         item.h = screen.aixH;
+        item.cull=screen.aixCull;item.alphaBack=screen.aixBack;
         if (screen.parent>=0) for(int id:a.world.ents[screen.parent].kids) {
             const auto& other=a.world.ents[id];
-            if(id==(int)i || other.aixW!=item.w || other.aixH!=item.h || !other.active ||
+            if(id==(int)i || other.aix!=screen.aix || other.aixW!=item.w || other.aixH!=item.h || !other.active ||
                !other.visible || other.destroyed || other.aixAlpha<=0.f) continue;
             float dist2=0, facing=0, l1=0, l2=0;
             for(int k=0;k<3;k++){
@@ -2675,7 +2682,7 @@ static void collectHolograms(App& a, const float* cam, std::vector<Screens::Holo
             }
             if(dist2<.01f && facing<0 && facing*facing>.995f*l1*l2) { item.paired=true; break; }
         }
-        item.alpha = screen.aixAlpha * std::min(1.f, (90.f - distance) / 18.f);
+        item.alpha = screen.aixAlpha * std::min(1.f, (limit-distance)/(.20f*limit));
         item.scene = a.screens.holoScene(screen.aix);
         item.seed = (uint32_t)i * 2654435761u;
         if (item.scene >= 0 || screen.adFallback) result.push_back(item);
@@ -3070,6 +3077,7 @@ static void frame(App& a) {
     const bool testGorilla=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"gorilla");
     const bool testEmp=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"emp");
     const bool testSandbox=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"sandbox");
+    const bool testInventory=getenv("HR_SMOKE")&&getenv("HR_TEST_UI")&&!strcmp(getenv("HR_TEST_UI"),"inventory");
     const bool testNovak=getenv("HR_SMOKE") && getenv("HR_TEST_UI") && !strcmp(getenv("HR_TEST_UI"),"novak");
     if (testNovak) dt = .1f;
     if (testPower || testTerminal || testGorilla || testEmp || testSandbox) dt = 1.f/30.f;
@@ -3149,6 +3157,10 @@ static void frame(App& a) {
         glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
     }
     if (a.inMenu && a.menuOk) {
+#ifdef HR_PC
+        bool testMenu=getenv("HR_SMOKE")&&getenv("HR_MENUPAGE");
+        if(testMenu)dt=.085f;
+#endif
         MenuAction act = a.menu.update(dt);
         if (a.menu.urlReq) { LOGI("menu: ссылка %s", a.menu.urlReq); openUrl(a.app, a.menu.urlReq); a.menu.urlReq = nullptr; }
         if (vrOn) { gVr.scrSet = false; vrMenuFrame(a); }
@@ -3179,7 +3191,18 @@ static void frame(App& a) {
                 if (mb) mb->postGrade = post && area;
                 if (post) a.menu.afterScene = [&a, mb, area]() { postEnd(a, area ? &mb->areaParams() : nullptr, false); };
                 else a.menu.afterScene = nullptr;
-                a.menu.draw(a.W, a.H); eglSwapBuffers(a.dpy, a.surf);
+                a.menu.draw(a.W, a.H);
+#ifdef HR_PC
+                if(testMenu){
+                    static int menuFrames=0,steady=0;
+                    if(a.menu.testShown())++steady;
+                    if(++menuFrames>230||steady>=6){
+                        LOGI("test menu: shown=%d plate=%d GL=%x",a.menu.testShown(),a.menu.testPlate(),glGetError());
+                        ANativeActivity_finish(a.app->activity);
+                    }
+                }
+#endif
+                eglSwapBuffers(a.dpy, a.surf);
             }
         }
         if (act.type == MenuAction::Exit) { LOGI("menu: exit"); ANativeActivity_finish(a.app->activity); }
@@ -3362,6 +3385,9 @@ static void frame(App& a) {
     }
     // движение
     if(a.sb.open)dt=0.f;
+#ifdef HR_PC
+    if(testInventory&&a.sb.active)dt=1.f/30.f;
+#endif
     float fwd[3] = {cosf(a.pitch) * cosf(a.yaw), cosf(a.pitch) * sinf(a.yaw), sinf(a.pitch)};
     float right[3] = {sinf(a.yaw), -cosf(a.yaw), 0};
     float speed = (a.fast ? 30.f : 7.f) * dt;
@@ -3690,6 +3716,62 @@ static void frame(App& a) {
 #ifdef HR_PC
     if (getenv("HR_SMOKE") && a.level && a.level->ready() && a.gameOk) {
         static int frames = 0;
+        if(getenv("HR_TEST_UI")&&!strcmp(getenv("HR_TEST_UI"),"ads")){
+            static std::vector<int> seen;
+            if(frames==0){
+                for(int i=0;i<int(a.world.ents.size());i++){
+                    const auto& e=a.world.ents[i];
+                    if(e.aixW<=0||!e.active||!e.visible||e.destroyed)continue;
+                    const float* t=e.m;
+                    const int scene=a.screens.holoScene(e.aix);
+                    LOGI("ad test: #%d %s parent=%s scene=%s id=%d size=%.2fx%.2f center=%.3f,%.3f,%.3f R=%.3f,%.3f,%.3f U=%.3f,%.3f,%.3f",i,e.name.c_str(),e.parent>=0?a.world.ents[e.parent].name.c_str():"-",e.aix.c_str(),scene,e.aixW,e.aixH,t[12],t[13],t[14],t[0],t[1],t[2],t[8],t[9],t[10]);
+                    bool found=false;
+                    for(int j:seen)if(a.world.ents[j].aix==e.aix)found=true;
+                    if(!found&&scene>=0)seen.push_back(i);
+                }
+                LOGI("ad test: variants=%zu",seen.size());
+            }
+            if(frames<int(seen.size())&&frames<10){
+                const auto& e=a.world.ents[seen[frames]];
+                const float* m=e.m;
+                float d[]={m[1]*m[10]-m[2]*m[9],m[2]*m[8]-m[0]*m[10],m[0]*m[9]-m[1]*m[8]};
+                if(e.aixW!=3||e.aixH!=2)for(auto& x:d)x=-x;
+                const float len=std::max(.0001f,hypotf(hypotf(d[0],d[1]),d[2]));
+                float range=std::max(1.05f*e.aixH*hypotf(hypotf(m[8],m[9]),m[10]),.63f*e.aixW*hypotf(hypotf(m[0],m[1]),m[2]));
+                float eye[3];for(int j=0;j<3;j++)eye[j]=m[j+12]+d[j]*range/len;
+                a.fly=true;memcpy(a.cam,eye,12);a.yaw=atan2f(-d[1],-d[0]);a.pitch=asinf(std::clamp(-d[2]/len,-1.f,1.f));
+                LOGI("ad shot: %d #%d %s",frames+1,seen[frames],e.aix.c_str());
+            }
+#ifdef _WIN32
+            if(frames>0&&frames<=10&&frames<=int(seen.size())){
+                extern void pcTestShot(const char*);pcTestShot(("ad"+std::to_string(frames)).c_str());
+            }
+#endif
+        }
+        if(testInventory&&a.sb.active){
+            auto& g=a.game;auto& sb=a.sb;
+            static int first=0;static bool single=false,busy=false,complete=false;
+            if(frames==0){sb.choose(a,Sandbox::Pistol);first=g.shotCount;}
+            if(frames==2)a.kFire=true;
+            if(frames==33){
+                single=g.shotCount==first+1&&g.ammo()==17&&g.avatarReserve()==150;
+                LOGI("inventory trigger: shots=%d loaded=%d reserve=%d",g.shotCount-first,g.ammo(),g.avatarReserve());
+                a.kFire=false;g.reloadAvatarItem();
+            }
+            if(frames==43){
+                busy=g.avatarReloading();a.kFire=true;
+#ifdef _WIN32
+                extern void pcTestShot(const char*);pcTestShot("reload");
+#endif
+            }
+            if(frames==90){
+                complete=!g.avatarReloading()&&g.ammo()==18&&g.avatarReserve()==149&&g.shotCount==first+1;
+                LOGI("inventory reload: shots=%d loaded=%d reserve=%d",g.shotCount-first,g.ammo(),g.avatarReserve());
+                a.kFire=false;sb.choose(a,Sandbox::Compact);
+            }
+            if(frames==93)sb.choose(a,Sandbox::Pistol);
+            if(frames==95)LOGI("inventory test: single=%d reload=%d complete=%d persisted=%d",single,busy,complete,g.ammo()==18&&g.avatarReserve()==149);
+        }
         if(testSandbox&&a.sb.active){
             auto& sb=a.sb;
             static int prop=-1;
@@ -3876,7 +3958,7 @@ static void frame(App& a) {
         if (testTerminal && frames==36) a.upgradeSel=1;
         const bool objectiveReady = a.objectiveRemaining > 0.f && a.objectiveRemaining <= 4.2f;
         if (testSurvival && frames==69) a.survival.testAdvance(a.game,a.world,a.player.pos);
-        if (++frames == (testSandbox ? 77 : testSurvival ? 84 : testNovak ? 84 : testEmp ? 48 : testGorilla ? 72 : testPower ? 45 : testTerminal ? 65 : testObjectives ? 250 : 12) ||
+        if (++frames == (testInventory ? 97 : testSandbox ? 77 : testSurvival ? 84 : testNovak ? 84 : testEmp ? 48 : testGorilla ? 72 : testPower ? 45 : testTerminal ? 65 : testObjectives ? 250 : 12) ||
             (testObjectives && objectiveReady)) {
             if (testObjectives) LOGI("smoke: objectives %s title=%s status=%d tasks=%zu queue=%zu looks=%zu time=%.2f",
                 objectiveReady ? "visible" : "timeout", a.objective.title.c_str(), (int)a.objective.status,
@@ -3884,6 +3966,8 @@ static void frame(App& a) {
             if (testTerminal) LOGI("terminal pick: center=%d mapped=%d ent=%d",
                 terminalHit(a,a.W*.5f,a.H*.5f),a.terminal.mapped,a.game.terminalEnt);
             if (testPower) a.game.testCircuits(*a.level,false);
+            if(getenv("HR_TEST_UI")&&!strcmp(getenv("HR_TEST_UI"),"cargo"))a.game.testCargo(*a.level);
+            if(getenv("HR_TEST_UI")&&!strcmp(getenv("HR_TEST_UI"),"physics")&&a.sb.active)a.sb.testPhysics(a);
             LOGI("smoke: game ready, %d frames, GL=%x, scale=%.2f", frames, glGetError(), a.renderScale);
             ANativeActivity_finish(a.app->activity);
         }
@@ -4066,6 +4150,7 @@ static int32_t onInput(android_app* app, AInputEvent* ev) {
             if(hit==0){a.sb.toggle(a);return 1;}
             if(hit==1){a.sb.third=!a.sb.third;return 1;}
             if(hit==2){a.sb.interact(a);return 1;}
+            if(hit==3&&!a.game.avatarAmmoText().empty()){a.game.reloadAvatarItem();return 1;}
         }
         if (a.upgradeOpen) {
             int idx = terminalHit(a,cbMenuX(a,x),y);

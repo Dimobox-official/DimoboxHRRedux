@@ -66,7 +66,8 @@ struct Ent {
     std::string storyText, storyTitle, storyDesc, storyPortrait, storyVoice, objectiveId;
     int fx = 0; float fxTtl = 10;   // 1 — искры fx_explodable_lightning (TimeToLive)
     std::string snd;              // soundemitter: SoundEventName (разово при включении)
-    std::string aix; float aixW = 0, aixH = 0, aixAlpha = 1; bool adFallback = false;   // рекламный голо-экран: сцена Name и сетка GeometryName (WxH, м)
+    std::string aix; float aixW = 0, aixH = 0, aixAlpha = 1, aixBack=1;
+    bool adFallback = false, aixCull=false;
     // camera_shake (script_object): нарастание AttackTime, удержание HoldTime, спад ReleaseTime; сила ShakeAmount в радиусе ShakeDistance
     bool shaker = false; float csA = 0.4f, csH = 0.2f, csR = 1.f, csDist = 8, csAmt = 1, csT = -1; bool csOne = true;
     // кнопка

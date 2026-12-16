@@ -826,6 +826,7 @@ const Sfx* Game::pickupSound(const std::string& n) const {
 }
 
 void Game::stopSounds() {
+    avatarItem.silence(mix);
     if (mix && fireVoice) mix->stopVoice(fireVoice);
     if (mix && elecVoice) mix->stopVoice(elecVoice);
     fireVoice = 0; elecVoice = 0;
@@ -942,7 +943,7 @@ void Game::updateGunAnim(float dt) {
         gunCur = c; gunPrevCt = -1;
     }
     // звуки событий клипа
-    if (mix && c && !loop && !avatarItem.soundReady()) {
+    if (mix && c && !loop && !avatarAmmoActive()) {
         auto it = gunEvents.find(c);
         if (it != gunEvents.end()) for (auto& e : it->second) if (e.t > gunPrevCt && e.t <= ct) mix->play(e.s.pick(), 0.55f);
     }
@@ -1430,15 +1431,81 @@ void Game::explode(Level& lvl, const float* p, float dmg, float radius, float r,
     if (fx) spawnExplosion(lvl.col, p, radius, b > r);
 }
 
+float Game::traceImpact(Level& lvl,const float* eye,const float* d,float dmg,float range,bool walls){
+    const Collision& col=lvl.col;
+    float tw = range;
+    float wn[3] = {-d[0], -d[1], -d[2]};
+    int bp = -1;
+    if (walls && col.raycast(eye, d, range, tw)) { memcpy(wn, col.hitN, 12); if (col.lastBox >= 0) bp = physByBox(col.lastBox); }
+    float pt; int pi = rayPhys(eye, d, tw, pt);
+    if (pi < 0 && bp >= 0) { pi = bp; pt = tw; }   // закреплённый предмет (машина, мотор ворот) — по коробке
+    if (pi >= 0) tw = pt;
+    float bt; int best = rayEnemies(eye, d, tw, bt);
+    if (best < 0 && pi >= 0) {
+        hitPhys(lvl, pi, dmg * DMG, d, 0.25f + dmg * 0.08f);
+        float hp3[3] = {eye[0] + d[0] * pt, eye[1] + d[1] * pt, eye[2] + d[2] * pt};
+        float bn[3] = {-d[0], -d[1], -d[2]};
+        spawnImpact(hp3, bn, false, true);
+        if (phys[pi].vehicle) carHit(lvl, phys[pi], hp3, bn);
+        if (frand() < 0.5f) at(snd.impactWall, hp3, 0.35f, 30);
+        return pt;
+    }
+    if (best >= 0) {
+        float hp3[3] = {eye[0] + d[0] * bt, eye[1] + d[1] * bt, eye[2] + d[2] * bt};
+        damageEnemy(lvl, best, dmg * DMG, hp3, dmg > 20);
+        float bn[3] = {-d[0], -d[1], -d[2]};
+        spawnImpact(hp3, bn, false, true);   // враги — роботы: искры
+        return bt;
+    }
+    if (tw < range) {
+        float hp3[3] = {eye[0] + d[0] * tw, eye[1] + d[1] * tw, eye[2] + d[2] * tw};
+        if (frand() < 0.35f) at(snd.impactWall, hp3, 0.35f, 30);
+        spawnImpact(hp3, wn, true, false);
+    }
+    return tw;
+}
+
+void Game::advanceAvatarBolts(Level& lvl,float dt) {
+    if(dt<=0)return;
+    for(size_t i=0;i<avatarBolts.size();){
+        auto& bolt=avatarBolts[i];
+        const float h=std::min(dt,bolt.ttl);
+        float delta[3]={bolt.velocity[0],bolt.velocity[1],bolt.velocity[2]-h*3.f};
+        const float speed=std::sqrt(delta[0]*delta[0]+delta[1]*delta[1]+delta[2]*delta[2]);
+        if(speed<.001f){avatarBolts.erase(avatarBolts.begin()+i);continue;}
+        for(float& v:delta)v/=speed;
+        // Sweep precisely this frame's path against the current scene so
+        // moving props and actors can enter or leave the trajectory.
+        const float travel=h*speed;
+        const float dmg=hr::AvatarInventory::profiles[hr::AvatarInventory::Bow].damage;
+        const float distance=traceImpact(lvl,bolt.pos,delta,dmg,travel,true);
+        Tracer streak{};
+        memcpy(streak.a,bolt.pos,12);
+        for(int k=0;k<3;++k)bolt.pos[k]+=delta[k]*distance;
+        memcpy(streak.b,bolt.pos,12);
+        streak.life=streak.maxLife=.045f;tracers.push_back(streak);
+        if(tracers.size()>24)tracers.erase(tracers.begin());
+        bolt.velocity[2]-=6.f*h;bolt.ttl-=h;
+        if(distance<travel||bolt.ttl<=0)avatarBolts.erase(avatarBolts.begin()+i);
+        else ++i;
+    }
+}
+
 void Game::fireMode(Level& lvl, const float* eye, const float* fwd) {
     const Collision& col = lvl.col;
     WeaponMode& m = mode();
-    float& am = ammoRef();
-    am = std::max(0.f, am - m.cost);
-    muzzle = 1; lastShot = 0;
-    if (curGun == 0) heat = std::min(1.f, heat + 0.05f);
-    spawnMuzzle();
-    {   // camera_shake из fx: minigun_shake 0.3, rocket_shake/плазма сильнее
+    using Inventory=hr::AvatarInventory;
+    const auto item=avatarInventory.current();
+    const bool local=avatarAmmoActive();
+    const bool melee=local&&item==Inventory::Bar;
+    if(!local){
+        float& am = ammoRef();
+        am = std::max(0.f, am - m.cost);
+    }
+    muzzle = melee?0.f:1.f; lastShot = 0;
+    if (!local && curGun == 0) heat = std::min(1.f, heat + 0.05f);
+    if(!melee)spawnMuzzle();
+    if(!melee){   // camera_shake из fx: minigun_shake 0.3, rocket_shake/плазма сильнее
         int k = m.kind;
         float sh = k == 0 || k == 5 || k == 6 ? 0.3f : k == 1 ? 0.8f : k == 3 || k == 7 ? 0.9f : 0.55f;
         shake = std::max(shake, sh);
@@ -1446,43 +1513,19 @@ void Game::fireMode(Level& lvl, const float* eye, const float* fwd) {
         float kick = k == 0 ? 0.35f : k == 5 ? 0.3f : k == 6 ? 0.15f : k == 1 ? 1.f : k == 3 ? 0.9f : 0.7f;
         recoil = std::min(1.f, recoil + kick);
     }
-    if (avatarItem.active()) avatarItem.trigger(mix);
-    if (!avatarItem.soundReady() && mix && m.shot.ok() && m.kind != 0) mix->play(m.shot.pick(), 0.75f, 0, false, 0.97f + frand() * 0.06f);
+    if(local){
+        avatarItem.trigger(mix);
+        if(!avatarItem.soundReady() && mix && !melee){
+            const auto& cue=item==Inventory::Shotgun?snd.shotShotgun:item==Inventory::Rocket?snd.shotRocket:snd.shotBolt;
+            if(cue.ok())mix->play(cue.pick(),.65f);
+        }
+    }else if (mix && m.shot.ok() && m.kind != 0) mix->play(m.shot.pick(), 0.75f, 0, false, 0.97f + frand() * 0.06f);
     // точка вылета снаряда — чуть правее и ниже глаза, как ствол
     float right[3] = {fwd[1], -fwd[0], 0};
     float rl = sqrtf(right[0] * right[0] + right[1] * right[1]); if (rl > 1e-4f) { right[0] /= rl; right[1] /= rl; }
     float muzzleP[3] = {eye[0] + fwd[0] * 0.5f + right[0] * 0.12f, eye[1] + fwd[1] * 0.5f + right[1] * 0.12f, eye[2] + fwd[2] * 0.5f - 0.12f};
-    auto hitscan = [&](const float* d, float dmg, float range, bool walls) {
-        float tw = range;
-        float wn[3] = {-d[0], -d[1], -d[2]};
-        int bp = -1;
-        if (walls && col.raycast(eye, d, range, tw)) { memcpy(wn, col.hitN, 12); if (col.lastBox >= 0) bp = physByBox(col.lastBox); }
-        float pt; int pi = rayPhys(eye, d, tw, pt);
-        if (pi < 0 && bp >= 0) { pi = bp; pt = tw; }   // закреплённый предмет (машина, мотор ворот) — по коробке
-        if (pi >= 0) tw = pt;
-        float bt; int best = rayEnemies(eye, d, tw, bt);
-        if (best < 0 && pi >= 0) {
-            hitPhys(lvl, pi, dmg * DMG, d, 0.25f + dmg * 0.08f);
-            float hp3[3] = {eye[0] + d[0] * pt, eye[1] + d[1] * pt, eye[2] + d[2] * pt};
-            float bn[3] = {-d[0], -d[1], -d[2]};
-            spawnImpact(hp3, bn, false, true);
-            if (phys[pi].vehicle) carHit(lvl, phys[pi], hp3, bn);
-            if (frand() < 0.5f) at(snd.impactWall, hp3, 0.35f, 30);
-            return pt;
-        }
-        if (best >= 0) {
-            float hp3[3] = {eye[0] + d[0] * bt, eye[1] + d[1] * bt, eye[2] + d[2] * bt};
-            damageEnemy(lvl, best, dmg * DMG, hp3, dmg > 20);
-            float bn[3] = {-d[0], -d[1], -d[2]};
-            spawnImpact(hp3, bn, false, true);   // враги — роботы: искры
-            return bt;
-        }
-        if (tw < range) {
-            float hp3[3] = {eye[0] + d[0] * tw, eye[1] + d[1] * tw, eye[2] + d[2] * tw};
-            if (frand() < 0.35f) at(snd.impactWall, hp3, 0.35f, 30);
-            spawnImpact(hp3, wn, true, false);
-        }
-        return tw;
+    auto hitscan = [&](const float* d,float dmg,float range,bool walls) {
+        return traceImpact(lvl,eye,d,dmg,range,walls);
     };
     auto jitter = [&](float sx, float sy, float* d) {
         float up[3] = {-fwd[0] * fwd[2], -fwd[1] * fwd[2], fwd[0] * fwd[0] + fwd[1] * fwd[1]};
@@ -1491,6 +1534,36 @@ void Game::fireMode(Level& lvl, const float* eye, const float* fwd) {
         for (int k = 0; k < 3; k++) d[k] = fwd[k] + right[k] * a + up[k] * b;
         float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]); for (int k = 0; k < 3; k++) d[k] /= l;
     };
+    // The local view model is independent of the hidden HR weapon branch.
+    // Reuse the port's collision / impact pipeline. Only the RPG uses the
+    // original HR launcher projectile, which owns its own mode during flight.
+    if(local&&item!=Inventory::Rocket){
+        const auto& profile=Inventory::profiles[item];
+        if(melee){hitscan(fwd,profile.damage,1.8f,true);return;}
+        if(item==Inventory::Bow){
+            AvatarBolt bolt{};memcpy(bolt.pos,eye,12);
+            for(int k=0;k<3;++k)bolt.velocity[k]=fwd[k]*84.f;
+            avatarBolts.push_back(bolt);
+            return;
+        }
+        if(item==Inventory::Shotgun){
+            for(int i=0;i<7;++i){
+                float d[3];jitter(.087f,.087f,d);
+                hitscan(i?d:fwd,profile.damage,65.f,true);
+            }
+            return;
+        }
+        float d[3];memcpy(d,fwd,sizeof d);
+        if(item==Inventory::Smg || item==Inventory::Pulse)jitter(.008f,.008f,d);
+        const float distance=hitscan(d,profile.damage,250.f,true);
+        if(distance>1.5f){
+            Tracer tr;memcpy(tr.a,muzzleP,12);
+            for(int k=0;k<3;++k)tr.b[k]=eye[k]+d[k]*std::min(distance,120.f);
+            tr.life=tr.maxLife=.05f;tracers.push_back(tr);
+            if(tracers.size()>24)tracers.erase(tracers.begin());
+        }
+        return;
+    }
     switch (m.kind) {
     case 0: {   // очередь: Missrate 7 -> разброс ~0.6°
         float d[3]; jitter(0.006f, 0.006f, d);
@@ -1865,6 +1938,39 @@ static void rotAxis(const float* w, float dt, float* R) {   // R = Rot(w*dt) * R
 
 #include "emp.inc"
 
+bool Game::PhysObj::cargoFloor(const Collision& col,float above,float below,float& gz,int& id) const {
+    const float base=pos[2]-hz;
+    const float reach=std::min(.28f,r*.5f);
+    const float offsets[][2]={{0,0},{reach,0},{-reach,0},{0,reach},{0,-reach}};
+    bool found=false; gz=base-below; id=-1;
+    // The box centre may be over a seam in the row below. Test the footprint
+    // against other bodies and the map, excluding only the querying body.
+    auto sample=[&](float x,float y) {
+        float z,n; int owner=-1;
+        if (col.groundBelow(pos[0]+x,pos[1]+y,base+above,gz,z,n,box,&owner) && (!found || z>gz)) {
+            gz=z; id=owner; found=true;
+        }
+    };
+    for (auto& f:offsets) sample(f[0],f[1]);
+    // Narrow overlaps are common in low3: two tilted crates share only
+    // a 19 cm ledge. Probe the projected bottom corners in local axes.
+    if (cargo.axis<0) {
+        for(int j=0;j<3;++j) if(fabsf(R[3*j+2])<.25f) {
+            const float dx=.91f*cargo.half[j]*R[3*j],dy=.91f*cargo.half[j]*R[3*j+1];
+            sample(dx,dy); sample(-dx,-dy);
+        }
+        for (int mask=0;mask<8;++mask) {
+            float corner[3]={};
+            for(int j=0;j<3;++j) {
+                float side=(mask&(1<<j))?cargo.half[j]:-cargo.half[j];
+                for(int k=0;k<3;++k) corner[k]+=R[3*j+k]*side;
+            }
+            if (corner[2]+hz<.12f) sample(corner[0]*.91f,corner[1]*.91f);
+        }
+    }
+    return found;
+}
+
 void Game::setPhysics(const std::vector<PhysInfo>& v, Level& lvl) {
     phys.clear();
     empBarrels.clear(); empWaves.clear(); empHits.clear();
@@ -1896,14 +2002,34 @@ void Game::setPhysics(const std::vector<PhysInfo>& v, Level& lvl) {
         }
         // крупное (колонны, генераторы, щиты, вывески) стоит на месте, пока цело: в Havok такие тела не сдвинуть выстрелом
         if (!o.pinned && (o.hz > 1.0f || o.r > 0.95f || o.elec)) { o.pinned = true; }
-        if (!o.pinned) {   // висит в воздухе (на стене, под потолком) — в оригинале держится на месте, пока цел
+        if (!lvl.instNoSolid(o.inst) && o.cargo.init(lvl.instPath(o.inst),mn,mx)) {
+            o.box=o.cargo.addTo(lvl.col,pi.m,mn,mx);
+            o.hz=o.cargo.halfHeight(o.R);
+            if (o.pinned) ++pinnedN;
+        } else if (!o.pinned) {   // висит в воздухе (на стене, под потолком) — в оригинале держится на месте, пока цел
             float gz = 0, gn = 1, bot = o.pos[2] - o.hz;
             if (!lvl.col.groundBelow(o.pos[0], o.pos[1], o.pos[2], bot - 4.f, gz, gn) || bot - gz > 0.3f) { o.pinned = true; hung++; }
         }
         // форма модели, а не её габарит: у кабелей, куч мусора, поддонов коробка по габаритам — невидимая стена
-        if (o.pinned && !lvl.instNoSolid(o.inst)) { o.box = lvl.col.addBox(pi.m, mn, mx); lvl.col.setBoxMesh(o.box, lvl.instColTris(o.inst), pi.m); pinnedN++; }
+        if (o.pinned && o.box<0 && !lvl.instNoSolid(o.inst)) { o.box = lvl.col.addBox(pi.m, mn, mx); lvl.col.setBoxMesh(o.box, lvl.instColTris(o.inst), pi.m); pinnedN++; }
         phys.push_back(o);
     }
+    // All supports must be present before deciding whether an object hangs
+    // from a wall. Source layers can list the top box before the bottom row.
+    int stacked=0, cargo=0;
+    for (auto& o:phys) if (!o.dead && o.cargo.solid) {
+        ++cargo;
+        if (o.pinned) continue;
+        float z;
+        if (o.cargoFloor(lvl.col,.24f,.32f,z,o.support)) {
+            o.ground=true;
+            o.supportRevision=lvl.col.boxRevision(o.support);
+            if (o.support>=0) ++stacked;
+        } else {
+            o.pinned=true; ++hung; ++pinnedN;
+        }
+    }
+    LOGI("physics cargo: bodies=%d supported_on_boxes=%d",cargo,stacked);
     if (!empBarrels.empty()) {
         if ((mix || std::getenv("HR_SMOKE")) && !sEmp.ok()) {
             lib.open(*arch, {"dlc1_comp"});
@@ -1952,6 +2078,7 @@ void Game::hitPhys(Level& lvl, int i, float dmg, const float* dir, float impulse
         if (sElStart.ok()) at(sElStart, p, 1.f, 40);
     }
     if (!o.pinned) {
+        if (dmg>0 && impulse>0) o.impactArmed=true;
         float k = impulse / o.mass;
         for (int j = 0; j < 3; j++) o.vel[j] += dir[j] * k;
         o.w[0] += (frand() - 0.5f) * k * 3; o.w[1] += (frand() - 0.5f) * k * 3; o.w[2] += (frand() - 0.5f) * k * 2;
@@ -2167,10 +2294,16 @@ void Game::updatePhysics(Level& lvl, Player& pl, float dt) {
             }
             continue;
         }
-        // игрок толкает предмет
+        // A load's support can leave the stack through motion or destruction.
+        // Compare revisions for sleeping bodies without a per-frame floor scan.
+        if (o.cargo.solid && o.support>=0 && col.boxRevision(o.support)!=o.supportRevision) {
+            o.sleep=0; o.ground=false; o.support=-1;
+        }
+        // Walkable cargo already collides in Player::update. A second radial
+        // push here used to throw it sideways as soon as the player landed.
         float dx = o.pos[0] - pl.pos[0], dy = o.pos[1] - pl.pos[1];
         float hd = sqrtf(dx * dx + dy * dy), minD = o.r + Player::radius;
-        if (hd < minD && o.pos[2] + o.hz > pl.pos[2] + 0.1f && o.pos[2] - o.hz < pl.pos[2] + 1.8f) {
+        if (!o.cargo.solid && hd < minD && o.pos[2] + o.hz > pl.pos[2] + 0.1f && o.pos[2] - o.hz < pl.pos[2] + 1.8f) {
             float nx = hd > 1e-3f ? dx / hd : 1, ny = hd > 1e-3f ? dy / hd : 0;
             float push = minD - hd;
             if (o.mass < 4.f) { o.pos[0] += nx * push; o.pos[1] += ny * push; }
@@ -2188,7 +2321,7 @@ void Game::updatePhysics(Level& lvl, Player& pl, float dt) {
             // стены
             float n[3], c[3] = {o.pos[0], o.pos[1], o.pos[2] + std::max(0.f, o.hz - o.r) * 0.5f};
             float r = std::min(o.r, std::max(0.1f, o.hz));
-            if (col.pushSphere(c, r, n)) {
+            if (col.pushSphere(c, r, n,o.box) && (!o.cargo.solid || n[2]<.45f)) {
                 o.pos[0] += c[0] - o.pos[0] - 0; o.pos[1] = c[1];
                 float vn = o.vel[0] * n[0] + o.vel[1] * n[1] + o.vel[2] * n[2];
                 if (vn < 0) for (int k = 0; k < 3; k++) o.vel[k] -= 1.35f * vn * n[k];
@@ -2196,21 +2329,31 @@ void Game::updatePhysics(Level& lvl, Player& pl, float dt) {
             // пол
             float gz, gn;
             o.ground = false;
-            if (o.vel[2] <= 0.5f && col.groundBelow(o.pos[0], o.pos[1], o.pos[2] + 0.3f, o.pos[2] - o.hz - 0.05f, gz, gn) && o.pos[2] - o.hz <= gz + 0.02f) {
+            bool floor=false;
+            if (o.vel[2]<=.5f) {
+                if (o.cargo.solid) {
+                    floor=o.cargoFloor(col,.24f,.05f,gz,o.support);
+                    o.supportRevision=col.boxRevision(o.support);
+                } else floor=col.groundBelow(o.pos[0], o.pos[1], o.pos[2] + 0.3f, o.pos[2] - o.hz - 0.05f, gz, gn);
+            }
+            if (floor && o.pos[2]-o.hz<=gz+.02f) {
                 o.pos[2] = gz + o.hz;
                 if (o.vel[2] < -3.f) {
                     if (o.hitCd <= 0 && snd.impactWall.ok()) { at(snd.impactWall, o.pos, 0.3f, 25); o.hitCd = 0.3f; }
                     o.vel[2] = -o.vel[2] * 0.25f;
-                    if (o.explosive && o.vel[2] > 2.5f) hitPhys(lvl, (int)i, 2.f, o.vel, 0);
+                    // Passive movement or a lost support is not an attack.
+                    if (o.impactArmed && o.explosive && o.vel[2] > 2.5f) hitPhys(lvl, (int)i, 2.f, o.vel, 0);
                 } else o.vel[2] = 0;
+                o.impactArmed=false;
                 o.ground = true;
-                float f = std::max(0.f, 1.f - 3.5f * h);
+                float f = o.cargo.axis>=0 ? 1.f : std::max(0.f, 1.f - 3.5f * h);
                 o.vel[0] *= f; o.vel[1] *= f;
             }
         }
         // вращение: на полу предмет не катится шаром — скользит с трением и оседает на ближайшую грань
         // (ось модели, сильнее всего смотрящая вверх/вниз, доворачивается до вертикали); в воздухе — кувыркается и затухает
-        if (o.ground) {
+        bool rolling=o.ground && o.cargo.roll(o.R,o.vel,o.w,dt);
+        if (o.ground && !rolling) {
             int kb = 2; float bd = 0;
             for (int k = 0; k < 3; k++) { float d = fabsf(o.R[3 * k + 2]); if (d > bd) { bd = d; kb = k; } }
             float ax[3] = {o.R[3 * kb], o.R[3 * kb + 1], o.R[3 * kb + 2]};
@@ -2223,14 +2366,20 @@ void Game::updatePhysics(Level& lvl, Player& pl, float dt) {
             for (int k = 0; k < 3; k++) o.w[k] += (tw[k] - o.w[k]) * std::min(1.f, dt * 10);
             float f = std::max(0.f, 1.f - 4.f * dt);   // трение скольжения сильнее
             o.vel[0] *= f; o.vel[1] *= f;
-        } else for (float& x : o.w) x *= std::max(0.f, 1.f - dt * 0.5f);
+        } else if (!o.ground) for (float& x : o.w) x *= std::max(0.f, 1.f - dt * 0.5f);
         rotAxis(o.w, dt, o.R);
+        if (o.cargo.solid) {
+            const float hz=o.cargo.halfHeight(o.R);
+            if (o.ground) o.pos[2]+=hz-o.hz;
+            o.hz=hz;
+        }
         float sp = fabsf(o.vel[0]) + fabsf(o.vel[1]) + fabsf(o.vel[2]) + (fabsf(o.w[0]) + fabsf(o.w[1]) + fabsf(o.w[2])) * 0.2f;
         o.sleep = o.ground && sp < 0.08f ? o.sleep + dt : 0;
         if (o.sleep > 0.8f) { o.vel[0] = o.vel[1] = o.vel[2] = 0; o.w[0] = o.w[1] = o.w[2] = 0; }
         float M[16] = {o.R[0], o.R[1], o.R[2], 0, o.R[3], o.R[4], o.R[5], 0, o.R[6], o.R[7], o.R[8], 0, 0, 0, 0, 1};
         for (int k = 0; k < 3; k++) M[12 + k] = o.pos[k] - (o.R[k] * o.c[0] + o.R[3 + k] * o.c[1] + o.R[6 + k] * o.c[2]);
         lvl.moveInstance(o.inst, M);
+        if (o.box>=0) lvl.col.setBox(o.box,M);
     }
 }
 
@@ -2811,7 +2960,7 @@ void Game::spawnExplosion(const Collision& col, const float* p, float radius, bo
 
 void Game::startLevel(const std::vector<SpawnInfo>& spawns, const std::vector<PickupInfo>& items, const std::vector<PickupInfo>& drops) {
     avatar.reset(); avatarView = 0; avatarExternalItem = false;
-    avatarItem.close(mix); avatarItemId.clear();
+    avatarItem.close(mix); avatarItemId.clear(); avatarInventory={}; avatarBolts.clear();
     enemies.clear(); eshots.clear(); escapes.clear();
     empBarrels.clear(); empWaves.clear(); empHits.clear();
 #ifdef HR_PC
@@ -2898,8 +3047,25 @@ void Game::updatePresses(Level& lvl,const float* feet) {
     }
 }
 
+std::string Game::avatarAmmoText(bool english) const {
+    if(!avatarAmmoActive()||!avatarInventory.capacity())return {};
+    if(infAmmo)return english?"UNLIMITED":"БЕЗ ЛИМИТА";
+    std::string text=std::to_string(ammo())+" / "+std::to_string(avatarReserve());
+    if(avatarReloading()){
+        text+=english?"   RELOADING  ":"   ПЕРЕЗАРЯДКА  ";
+        text+=std::to_string(int(100.f*reloadFrac()))+"%";
+    }
+    return text;
+}
+
 bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, const float* fwd, bool fire, float dt) {
-    if (avatarExternalItem && avatarView && !avatarItemId.empty())
+    const bool heldInput=fire;
+    const bool localItem=avatarExternalItem&&avatarView&&!avatarItemId.empty();
+    if(avatarInventory.select(localItem?std::string_view(avatarItemId):std::string_view{})){
+        fireHold=0;modeShowT=0;
+        if(avatarInventory.active())LOGI("sandbox item: %s clip=%d reserve=%d",avatarItemId.c_str(),ammo(),avatarReserve());
+    }
+    if (localItem)
         avatarItem.tick(A,avatarItemId,mix,dt,fwd,std::hypot(pl.vel[0],pl.vel[1]));
     else if (avatarItem.active()) avatarItem.deselect(mix);
     if (!escapes.empty() && dt > 0.f) updateEscapes(dt);
@@ -2986,31 +3152,45 @@ bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, c
         switchT -= dt;
         if (switchT <= 0) { switchT = 0; if (switchClip) { switchClip = nullptr; applyMode(); gunT = 0; } }
     }
-    if (katana) { updateKatana(lvl, pl, eye, fwd, fire, dt); fire = false; }
+    const bool local=avatarAmmoActive();
+    if (katana&&!local) { updateKatana(lvl, pl, eye, fwd, fire, dt); fire = false; }
+    using ItemEvent=hr::AvatarInventory::Event;
+    if(local&&infAmmo&&avatarReloading())avatarItem.cancelReload(mix);
+    const auto itemEvent=avatarInventory.tick(dt,heldInput,landT<0&&switchT<=0&&!(vr&&gunAway),
+                                              infAmmo,local?avatarItem.reloadLength():0.f);
+    if(local){
+        modeShowT=0;
+        fire=itemEvent==ItemEvent::Fire;
+        if(itemEvent==ItemEvent::Reload){
+            avatarItem.reload(mix,avatarInventory.duration());
+            LOGI("sandbox reload: %s clip=%d reserve=%d seconds=%.3f",avatarItemId.c_str(),ammo(),avatarReserve(),avatarInventory.duration());
+        }
+    }
     fireHold = fire && switchT <= 0 ? fireHold + dt : 0;
     WeaponMode& wm = mode();
     float& am = ammoRef();
-    bool canFire = switchT <= 0 && am >= wm.cost - 1e-3f;
+    bool canFire = local || (switchT <= 0 && am >= wm.cost - 1e-3f);
     bool shooting = fire && canFire;
     if (mix) {
         // очередь: петля minigun1, по отпусканию — хвост и automatic_after_fire
-        bool loopOn = shooting && wm.kind == 0 && !avatarItem.soundReady();
+        bool loopOn = shooting && wm.kind == 0 && !local;
         if (loopOn && !fireVoice && wm.shot.ok()) fireVoice = mix->play(wm.shot.pick(), 0.55f, 0, true);
         if (!loopOn && fireVoice) {
             mix->stopVoice(fireVoice); fireVoice = 0;
             if (snd.fireTail.ok()) mix->play(snd.fireTail.pick(), 0.5f);
             if (snd.afterFire.ok()) mix->play(snd.afterFire.pick(), 0.4f);
         }
-        bool elecOn = shooting && wm.kind == 6 && !avatarItem.soundReady();
+        bool elecOn = shooting && wm.kind == 6 && !local;
         if (elecOn && !elecVoice && snd.elecLoop.ok()) elecVoice = mix->play(snd.elecLoop.pick(), 0.6f, 0, true);
         if (!elecOn && elecVoice) { mix->stopVoice(elecVoice); elecVoice = 0; if (snd.elecStop.ok()) mix->play(snd.elecStop.pick(), 0.5f); }
-        if (fire && switchT <= 0 && !canFire && noAmmoT <= 0 && snd.noAmmo.ok()) { mix->play(snd.noAmmo.pick(), 0.6f); noAmmoT = 0.6f; }
+        if (((fire && switchT <= 0 && !canFire)||itemEvent==ItemEvent::Empty) && noAmmoT <= 0 && snd.noAmmo.ok()) { mix->play(snd.noAmmo.pick(), 0.6f); noAmmoT = 0.6f; }
     }
-    if (shooting && fireCd <= 0 && !(vr && gunAway)) {
-        fireCd = wm.reload;
+    if (shooting && (local||fireCd <= 0) && !(vr && gunAway)) {
+        if(!local)fireCd = wm.reload;
         fireMode(lvl, vr ? vrAimO : eye, vr ? vrAimD : fwd);
         shotCount++;
     }
+    if(!avatarBolts.empty())advanceAvatarBolts(lvl,dt);
     updateProjectiles(lvl, eye, dt);
     updateGunAnim(dt);
     updateRain(lvl, eye, dt);
@@ -3493,6 +3673,7 @@ bool Game::update(const Archives& A, Level& lvl, Player& pl, const float* eye, c
         if (dx * dx + dy * dy > 1.3f * 1.3f || dz < -1.0f || dz > 2.0f) continue;
         bool did = false;
         if (p.info.hp > 0 && health < maxHealth()) { health = std::min(maxHealth(), health + p.info.hp); did = true; }
+        if(local && avatarInventory.collect(std::max(p.info.ep1,p.info.ep2)))did=true;
         if (p.info.ep1 > 0 && ep1 < ep1Max) { ep1 = std::min(ep1Max, ep1 + p.info.ep1); did = true; }
         if (p.info.ep2 > 0 && ep2 < ep2Max) { ep2 = std::min(ep2Max, ep2 + p.info.ep2); did = true; }
         if (p.info.xp > 0) { xp += p.info.xp; did = true; }
@@ -3986,7 +4167,7 @@ void Game::destroy() {
     projs.clear(); arcs.clear();
     hudModel.destroy(); hudOk = false; panelsOk = false;
     bodyModel.destroy(); bodyOk = false; sword.destroy(); swordOk = false;
-    avatarItem.close(mix);
+    avatarItem.close(mix);avatarInventory={};avatarBolts.clear();
     avatar = {}; avatarView = 0; avatarExternalItem = false;
     rend.destroy();
     gameTexturesReset();
@@ -4423,12 +4604,17 @@ void Game::attachWorld(World* w, Level* l) {
 
 #ifdef HR_PC
 #include "circuit_test.inc"
+#include "cargo_test.inc"
 #endif
 void Game::physFunc(int i, const std::string& f, float arg) {
     if (i < 0 || i >= (int)phys.size() || !curLvl) return;
     PhysObj& o = phys[i];
     if (f == "Fatboy_Detonate" && o.empIndex >= 0) { explodePhys(*curLvl, i); return; }
     if (f == "SetImmortal") o.immortal = arg > 0;
+    else if (f == "SetVisible") {
+        // Script-hidden cargo on Junkyard must not leave a wall behind.
+        if (o.cargo.solid && o.box>=0) curLvl->col.enableBox(o.box,!o.dead && arg>0);
+    }
     else if (f == "Pin") {
         if (o.dead) return;
         if (arg > 0 && !o.pinned) {
@@ -4441,8 +4627,10 @@ void Game::physFunc(int i, const std::string& f, float arg) {
             else if (o.box >= 0) { curLvl->col.setBox(o.box, M); curLvl->col.enableBox(o.box, true); }
         } else if (arg <= 0 && o.pinned) {
             o.pinned = false; o.sleep = 0;
-            if (o.box >= 0) curLvl->col.enableBox(o.box, false);
-            o.box = -1;
+            if (!o.cargo.solid) {
+                if (o.box >= 0) curLvl->col.enableBox(o.box, false);
+                o.box = -1;
+            }
         }
     } else if (f == "ApplyDamage") {
         if (o.dead || o.immortal) return;

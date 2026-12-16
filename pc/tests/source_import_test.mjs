@@ -36,6 +36,7 @@ const bytes=Buffer.alloc(5000,44)
 assert.deepEqual(unpack(packArchive(new Map([['data/test.vec',bytes]]))).get('data/test.vec'),bytes)
 assert.throws(()=>packArchive(new Map([['../stolen.bin',bytes]])),/Invalid archive key/)
 assert.throws(()=>importConstruct(Buffer.alloc(10)),/VBSP/)
+assert.throws(()=>importConstruct(Buffer.alloc(10),[],'../gm_flatgrass'),/expected gm_construct/)
 const malformed=Buffer.alloc(1036)
 malformed.write('VBSP');malformed.writeUInt32LE(20,4);malformed.writeUInt32LE(0x7fffffff,12)
 assert.throws(()=>importConstruct(malformed),/lump/)
@@ -69,8 +70,54 @@ assert.deepEqual(vtfToDds(vtf).subarray(128),Buffer.alloc(32,99))
 assert.deepEqual(vtfToDds(vtf,4).subarray(128),Buffer.alloc(8,51))
 assert.throws(()=>vtfToDds(vtf.subarray(0,-1)),/Truncated/)
 
+// gm_flatgrass has a complete roof with a traversable tunnel and a second,
+// miniature patch of countryside below it. Test the exported triangles, not
+// a copied bounding box or a list of BSP planes.
+function checkFlatgrass(triangles,materials,sky){
+  assert(materials.has('grass')&&materials.has('brick')&&materials.has('concrete'))
+  assert(sky>1000,'sky mesh is absent or participates in collisions')
+  const near=(a,b)=>Math.abs(a-b)<.04
+  // Coordinates use Source units in this fixture for easy comparison with BSP.
+  function hits(x,y,axis=2){
+    const hits=[],u=(axis+1)%3,v=(axis+2)%3
+    for(const [a,b,c] of triangles){
+      const bx=b[u]-a[u],by=b[v]-a[v],cx=c[u]-a[u],cy=c[v]-a[v]
+      const area=bx*cy-cx*by
+      if(Math.abs(area)<1.e-6)continue
+      const i=((x-a[u])*cy-(y-a[v])*cx)/area,j=((y-a[v])*bx-(x-a[u])*by)/area
+      if(Math.min(i,j,1-i-j)<-1.e-5)continue
+      const h=(1-i-j)*a[axis]+i*b[axis]+j*c[axis]
+      hits.push([h,Math.sign(area)])
+    }
+    return hits
+  }
+  function expect(x,y,z,sign=1,axis=2){
+    const list=hits(x,y,axis)
+    assert(list.some(([p,s])=>s===sign&&near(p,z)), 'bad surface '+[x,y,z,sign,axis]+' hits='+JSON.stringify(list))
+  }
+  for(const x of [-704,-512,-320,-128,64,256,448,640])
+    for(const y of [-576,-384,-192,0,192,384,576])expect(x,y,-12288)
+  for(const x of [-15200,-2000,2000,15200])
+    for(const y of [-15200,-2000,2000,15200])expect(x,y,-12800)
+  for(const x of [-300,1,300]) {
+    expect(x,2,-12416,-1) // ceiling must not be a second floor
+    for(const y of [-1350,-980,-200,150,980,1350])expect(x,y,-12800)
+    assert(!hits(-12740,x,1).some(([p])=>Math.abs(p)<1350),'blocked passage along Y')
+  }
+  for(const y of [16,320]){
+    expect(y,-12600,-384,1,0);expect(y,-12600,384,-1,0)
+    expect(y,-12600,-1024,-1,0);expect(y,-12600,1024,1,0)
+  }
+  for(const tri of triangles)for(const p of tri)
+    assert(Math.max(Math.abs(p[0]),Math.abs(p[1]))<15361&&p[2]>=-12801&&p[2]<=-12287,'collision outside playable world')
+  console.log('gm_flatgrass: 56 roof starts, 16 field, 18 passage, ceiling and opposite wall probes OK')
+}
+
 function checkLevel(archive,id){
-  const files=unpack(archive),dir='data/levels/'+id+'/'
+  const files=unpack(archive)
+  id??=['gm_construct','gm_flatgrass'].find(id=>files.has('data/levels/'+id+'/'+id+'.rhm'))
+  assert(id,'expected a converted map archive')
+  const dir='data/levels/'+id+'/',flat=id==='gm_flatgrass',triangles=[],materials=new Set()
   const rhm=files.get(dir+id+'.rhm'),meta=files.get(dir+id+'.metabin')
   assert.equal(rhm.toString('ascii',0,4),'RHM ')
   const vc=meta.readUInt32LE(32),ic=meta.readUInt32LE(28),groups=meta.readUInt32LE(36)
@@ -80,7 +127,9 @@ function checkLevel(archive,id){
   const [x,y,z]=config.match(/Position = ::Vector\( (.+?) \)/)[1].split(',').map(Number)
   const [w,,,qz]=config.match(/Orientation = ::Quaternion\( (.+?) \)/)[1].split(',').map(Number)
   const yaw=Math.PI/2-2*Math.atan2(qz,w)
-  assert(Math.abs(yaw-(id==='gm_construct'?Math.PI:Math.PI*.5))<.001)
+  assert(Math.abs(yaw-(flat?0:id==='gm_construct'?Math.PI:Math.PI*.5))<.001)
+  let sky=0
+  if(flat)assert(Math.hypot(x+13.0048,y-14.6304,z+312.0898)<.001)
   let floor=-Infinity,p=40,vertices=0,indices=0,wet=0
   for(let i=0;i<groups;i++){
     const n=meta.readUInt32LE(p);p+=4
@@ -89,6 +138,13 @@ function checkLevel(archive,id){
     const texture=mat.match(/Diffuse = "([^"]+)"/)[1]
     const dds=files.get(dir+'textures/'+texture+'.dds')
     assert.equal(dds.toString('ascii',0,4),'DDS ')
+    if(flat){
+      assert(dds.readUInt32LE(12)>=64&&dds.readUInt32LE(16)>=64,'missing texture '+name)
+      materials.add(name.split('_')[1])
+      const detail=mat.match(/Detail = "([^"]+)"/)?.[1]
+      if(detail)assert(files.has(dir+'textures/'+detail+'.dds'))
+      if(name.includes('_concrete_pav_'))assert(files.has(dir+'textures/'+name+'_n.dds'))
+    }
     const start=meta.readUInt32LE(p+24),first=meta.readUInt32LE(p+28)
     const count=meta.readUInt32LE(p+32),size=meta.readUInt32LE(p+36)
     assert.equal(start,vertices);assert.equal(first,indices)
@@ -102,7 +158,15 @@ function checkLevel(archive,id){
     }
     for(let j=0;j<count*3;j+=3){
       const a=pos(j),b=pos(j+1),c=pos(j+2)
-      if(mat.match(/Name = "(water|translucent)"|PhysicsCollisionGroup = "0"/))continue
+      if(mat.match(/Name = "(water|translucent)"|PhysicsCollisionGroup = "0"/)){
+        if(flat){
+          sky++
+          const center=[0,1].map(k=>(a[k]+b[k]+c[k])/3)
+          assert(Math.max(...center.map(Math.abs))>390.12,'miniature terrain intersects playable field')
+        }
+        continue
+      }
+      if(flat)triangles.push([a,b,c].map(v=>v.map(q=>q/.0254)))
       const bx=b[0]-a[0],by=b[1]-a[1],cx=c[0]-a[0],cy=c[1]-a[1]
       const area=bx*cy-cx*by
       if(area<=1e-6)continue
@@ -115,9 +179,12 @@ function checkLevel(archive,id){
   assert.equal(vertices,vc)
   assert.equal(indices,ic)
   assert.equal(meta.length,p)
-  assert(wet>0)
+  if(flat){
+    assert.equal(wet,0)
+    checkFlatgrass(triangles,materials,sky)
+  }else assert(wet>0)
   assert(z-floor>=-.01&&z-floor<.5,'missing floor at spawn, gap '+(z-floor))
   console.log(id,vertices,'vertices,',ic/3,'triangles, spawn gap',(z-floor).toFixed(3),'m')
 }
 checkLevel(readFileSync(new URL('../../app/src/main/assets/sandbox/pc_arch_dimobox_sandbox.bin',import.meta.url)),'dm_sandbox')
-if(process.argv[2])checkLevel(readFileSync(process.argv[2]),'gm_construct')
+for(const file of process.argv.slice(2))checkLevel(readFileSync(file))

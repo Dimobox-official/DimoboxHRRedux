@@ -214,7 +214,13 @@ private:
     void sfx(const Sfx& s, float vol);
     // для попадания пальцем: прямоугольники пунктов на экране
     struct Hit { float x0, y0, x1, y1; int idx; float trackX=0, trackWidth=0; };
-    bool screenPanel=false;
+    bool screenPanel=false, resumeLive=false;
+#ifdef HR_PC
+public:
+    bool testShown() const { return phase==Shown&&winAlpha>.99f&&!hits.empty(); }
+    bool testPlate() const { return plateOk&&!screenPanel; }
+private:
+#endif
     int previewPointer=-1;
     float pageAge=0;
     GLuint panelProgram=0, panelVAO=0, panelVBO=0;

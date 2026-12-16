@@ -600,6 +600,9 @@ int Level::loadModel(const Archives& A, const std::string& rhmPath) {
     std::set<uint32_t> shardSub;   // осколки разрушаемого объекта (узлы s_*)
     std::map<uint32_t,int> wagonNodes;
     const bool wagon = rhmPath.find("/junkyard_wagon/")!=std::string::npos;
+    const bool displayProp = dir.find("/bench_") != std::string::npos || dir.find("/zappelin_") != std::string::npos ||
+                             dir.find("/sign_") != std::string::npos || dir.find("/kiosk_") != std::string::npos ||
+                             dir.find("/hologram_") != std::string::npos || dir.find("/kasa_") != std::string::npos;
     {
         size_t q = 0x28;
         for (uint32_t i = 0; i < n && q + 4 <= m.size(); i++) {
@@ -616,7 +619,7 @@ int Level::loadModel(const Archives& A, const std::string& rhmPath) {
             if (ok) {
                 tok.emplace_back((const char*)&m[q + 4], l);
                 q += 4 + l;
-                if (wagon) nodeOffsets.push_back(q);
+                if (wagon || displayProp) nodeOffsets.push_back(q);
             } else q++;
         }
         // блок материала: пары ключ/значение ("Diffuse", файл, ...), в конце "Material", имя
@@ -654,6 +657,26 @@ int Level::loadModel(const Archives& A, const std::string& rhmPath) {
                     if (tok[j].rfind("s_",0)==0) shardSub.insert(k);
                     for (int b=0;b<4;++b) if (tok[j]==names[b]) wagonNodes[k]=b;
                 }
+            }
+        } else if (displayProp && afterMat>0 && afterMat+1<tok.size() && tok.size()-afterMat<n &&
+                   tok[afterMat].rfind("d_00_",0)==0) {
+            // A sign can have several materials per node. The two bent sections
+            // of bench_neon_01_a, for example, own four submeshes in total and
+            // would otherwise cut through the active display. Accept a split
+            // only if all ranges form a complete intact + debris partition.
+            uint32_t end=0, intact=0;
+            for (size_t j=afterMat; j<tok.size(); ++j) {
+                const size_t off=nodeOffsets[j]+24;
+                if (off+8>m.size() || (j!=afterMat && tok[j].rfind("s_01_",0)!=0)) { intact=0; break; }
+                uint32_t first,count;
+                memcpy(&first,m.data()+off,4); memcpy(&count,m.data()+off+4,4);
+                if (first!=end || !count || count>n-end) { intact=0; break; }
+                end+=count;
+                if (j==afterMat) intact=end;
+            }
+            if (end==n && intact>0 && intact<n) {
+                for (uint32_t k=intact;k<n;++k) shardSub.insert(k);
+                if (getenv("HR_AUDIT")) LOGI("display mesh: %s intact=%u debris=%u",rhmPath.c_str(),intact,n-intact);
             }
         } else if (afterMat > 0 && tok.size() - afterMat == n) {
             bool hasD = false;

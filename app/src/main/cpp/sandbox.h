@@ -13,6 +13,8 @@ struct Sandbox {
     struct Prop {
         int type=-1,box=-1; float p[3]{},v[3]{},yaw=0;
         bool fixed=false;
+        float tilt=0,spin=0,yawRate=0,tipRate=0,sleep=0;
+        bool grounded=false;
     };
     std::array<Mesh,Count> models;
     std::array<Prop,64> props;
@@ -28,7 +30,15 @@ struct Sandbox {
     bool beam=false,reflect=true;
     DebugFlags quality;
     std::string notice;
-    static bool isMap(const std::string& id){return id=="dm_sandbox"||id=="gm_construct";}
+    static bool isMap(const std::string& id){return id=="dm_sandbox"||id=="gm_construct"||id=="gm_flatgrass";}
+    float clock=0;
+    int lastShot=0;
+    void wakeProps(){ for(auto& p:props)p.sleep=0; }
+    void simulate(App& a,const float* pos,const float* aim,float dt);
+    void nudge(App& a,const float* pos,const float* aim,float force);
+#ifdef HR_PC
+    void testPhysics(App& a);
+#endif
     static void mount(App& a);
     void init(App& a);
     void close(App& a);
